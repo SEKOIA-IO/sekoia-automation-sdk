@@ -2757,6 +2757,7 @@ dependencies = [
     { name = "sekoia-automation-models" },
     { name = "sentry-sdk" },
     { name = "tenacity" },
+    { name = "typing-extensions" },
 ]
 
 [package.optional-dependencies]
@@ -2817,6 +2818,7 @@ requires-dist = [
     { name = "sentry-sdk" },
     { name = "tenacity" },
     { name = "typer", marker = "extra == 'cli'", specifier = ">=0.20" },
+    { name = "typing-extensions", specifier = ">=4.12.2" },
     { name = "uv", marker = "extra == 'cli'", specifier = ">0.13.4" },
 ]
 provides-extras = ["cli"]

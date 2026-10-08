@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Add Gitbook support in the documentation generator for automation modules
 - `Module.configuration` is no longer typed as optional.
 - Add `typing-extensions` as an explicit dependency.
+- Type `GenericAPIAction.query_parameters` as a `ClassVar`.
 
 ### Fixed
 

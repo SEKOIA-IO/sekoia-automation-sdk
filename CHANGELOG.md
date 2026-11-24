@@ -23,6 +23,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and underscores. Their Docker parameters are their path in the module (e.g.
   `hwl/actions/get_track.yml`). `sync-library` fails on a module that still has
   HWL actions at its root, or on any other file or symbolic link in `hwl`.
+- `PersistentJSON` writes its file on leaving the context manager only when the
+  data changed, instead of on every use, including read-only ones.
+- Files of up to 50 MB written to S3 by `PersistentJSON`, `write`,
+  `Action.json_result` and connectors' events are sent with a single PutObject
+  request instead of a multipart upload of three requests.
 
 ## 1.29.1 - 2026-12-07
 

@@ -3,6 +3,7 @@ import uuid
 from functools import lru_cache
 from json.decoder import JSONDecodeError
 from pathlib import Path
+from typing import Any
 from weakref import WeakValueDictionary
 
 import boto3
@@ -18,6 +19,13 @@ from sekoia_automation.utils import capture_retry_error, chunks
 
 FilePath = Path | str
 UPLOAD_CHUNK_SIZE = 1024 * 1024 * 50  # 50MB
+
+# Largest payload written to S3 with a single PutObject request. Bigger ones go
+# through `S3Path.open()`, which uploads them in parts.
+SINGLE_PUT_MAX_SIZE = UPLOAD_CHUNK_SIZE
+
+# boto3 S3 resource registered for each bucket by `get_s3_data_path`
+_S3_RESOURCES: dict[str, Any] = {}
 
 
 @lru_cache
@@ -50,6 +58,7 @@ def get_s3_data_path(configuration: Configuration | None = None) -> Path:
         "s3", endpoint_url=endpoint_url, verify=ca_path, config=config
     )
     register_configuration_parameter(base_path, resource=stack_resource)
+    _S3_RESOURCES[bucket_name] = stack_resource
 
     # This will also ensure that credentials are set and valid
     # It will raise NoCredentialsError or something similar in case of failure
@@ -100,6 +109,27 @@ def _get_tls_client_credentials(
     return ca_path, cert_path, key_path
 
 
+def write_bytes(filepath: Path, data: bytes) -> None:
+    """Write `data` to `filepath`, replacing its content.
+
+    On S3, a payload of up to `SINGLE_PUT_MAX_SIZE` bytes is sent with a single
+    PutObject request. Writing through `S3Path.open()` always creates a
+    multipart upload (three requests, and more I/O on the storage side), even
+    for a file of a few bytes.
+    """
+    if isinstance(filepath, S3Path) and len(data) <= SINGLE_PUT_MAX_SIZE:
+        resource = _S3_RESOURCES.get(filepath.bucket)
+        if resource is not None:
+            resource.meta.client.put_object(
+                Bucket=filepath.bucket, Key=filepath.key, Body=data
+            )
+            return
+
+    with filepath.open("wb") as out:
+        for chunk in chunks(data, UPLOAD_CHUNK_SIZE):
+            out.write(chunk)
+
+
 def get_local_data_path() -> Path:
     return Path(constants.DATA_STORAGE)
 
@@ -136,10 +166,13 @@ class _SharedJSONState:
     opened on that file.
     """
 
-    __slots__ = ("__weakref__", "data", "loaded", "lock")
+    __slots__ = ("__weakref__", "data", "loaded", "lock", "persisted")
 
     def __init__(self) -> None:
         self.data: dict = {}
+        # Serialized content of the file as last read or written,
+        # None when unknown (file missing, unreadable or not loaded yet)
+        self.persisted: bytes | None = None
         # Whether the file was read, even if it was missing or empty
         self.loaded = False
         self.lock = threading.RLock()
@@ -180,6 +213,9 @@ class PersistentJSON:
     and lock: using the context manager is a transaction, so an instance never
     writes back keys that another instance changed in the meantime.
 
+    Leaving the context manager writes the file only when the data differs
+    from what was last read from or written to it.
+
     Args:
     ----
         filepath (str): path of the JSON file used to persist data.
@@ -219,7 +255,9 @@ class PersistentJSON:
                 with self._filepath.open("rb") as fd:
                     try:
                         self._data = orjson.loads(fd.read())
+                        self._state.persisted = orjson.dumps(self._data)
                     except JSONDecodeError:
+                        # Leave persisted unset so the next exit rewrites the file
                         logger.warning(
                             "Invalid JSON content in {filepath}, starting empty",
                             filepath=str(self._filepath),
@@ -236,10 +274,9 @@ class PersistentJSON:
     )
     def dump(self):
         with self._state.lock:
-            with self._filepath.open("wb") as out:
-                data = orjson.dumps(self._data)
-                for chunk in chunks(data, UPLOAD_CHUNK_SIZE):
-                    out.write(chunk)
+            data = orjson.dumps(self._data)
+            write_bytes(self._filepath, data)
+            self._state.persisted = data
 
     def __enter__(self):
         self._state.lock.acquire()
@@ -253,7 +290,8 @@ class PersistentJSON:
 
     def __exit__(self, _, __, ___):
         try:
-            self.dump()
+            if orjson.dumps(self._data) != self._state.persisted:
+                self.dump()
         finally:
             self._state.lock.release()
 
@@ -314,8 +352,6 @@ def write(
         data = content.encode("utf-8")
     else:
         data = orjson.dumps(content)
-    with filepath.open("wb") as out:
-        for chunk in chunks(data, UPLOAD_CHUNK_SIZE):
-            out.write(chunk)
+    write_bytes(filepath, data)
 
     return filepath.relative_to(data_path)

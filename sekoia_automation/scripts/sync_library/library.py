@@ -105,6 +105,13 @@ class SyncLibrary:
                 if "outputs" not in obj:
                     obj["outputs"] = {}
 
+                if (
+                    name == "connector"
+                    and content.get("feature_flags")
+                    and "feature_flags" not in obj
+                ):
+                    obj["feature_flags"] = []
+
                 for k in content.keys():
                     if k in obj and content[k] == obj[k]:
                         del obj[k]

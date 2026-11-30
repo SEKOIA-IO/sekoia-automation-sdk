@@ -435,6 +435,51 @@ def test_sync_list_not_updated(
     assert requests_mock.request_history[-1].json().get("slug") == "slug-connector-test"
 
 
+def test_sync_list_clears_removed_feature_flags(requests_mock, module, connector):
+    sync_lib = SyncLibrary(SYMPOHNY_URL, API_KEY, Path("tests/data"))
+    url = f"{SYMPOHNY_URL}/connectors/{connector['uuid']}"
+    requests_mock.get(
+        url,
+        status_code=200,
+        json={**connector, "outputs": {}, "feature_flags": ["reveal-beta-connectors"]},
+    )
+    requests_mock.patch(url, status_code=200, json=connector)
+
+    sync_lib.sync_list(module["name"], module["uuid"], [connector], "connector")
+
+    assert requests_mock.request_history[-1].method == "PATCH"
+    assert requests_mock.request_history[-1].json() == {"feature_flags": []}
+
+
+def test_sync_list_keeps_declared_feature_flags(requests_mock, module, connector):
+    sync_lib = SyncLibrary(SYMPOHNY_URL, API_KEY, Path("tests/data"))
+    connector["feature_flags"] = ["reveal-beta-connectors"]
+    requests_mock.get(
+        f"{SYMPOHNY_URL}/connectors/{connector['uuid']}",
+        status_code=200,
+        json={**connector, "outputs": {}},
+    )
+
+    sync_lib.sync_list(module["name"], module["uuid"], [connector], "connector")
+
+    assert [request.method for request in requests_mock.request_history] == ["GET"]
+
+
+def test_sync_list_leaves_the_feature_flags_of_a_trigger(
+    requests_mock, module, trigger
+):
+    sync_lib = SyncLibrary(SYMPOHNY_URL, API_KEY, Path("tests/data"))
+    requests_mock.get(
+        f"{SYMPOHNY_URL}/triggers/{trigger['uuid']}",
+        status_code=200,
+        json={**trigger, "outputs": {}, "feature_flags": ["some-flag"]},
+    )
+
+    sync_lib.sync_list(module["name"], module["uuid"], [trigger], "trigger")
+
+    assert [request.method for request in requests_mock.request_history] == ["GET"]
+
+
 HWL_ACTION = """
 name: Get track
 uuid: 4c5b9d1e-9a3c-4d0e-8f43-3c1b2a7e9f10

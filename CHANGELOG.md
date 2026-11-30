@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which keeps no cookie: an action sets its task as running then sends its
   results over the same connection, instead of opening a new connection, with
   its TLS handshake, for each request.
+- The CLI and code generation dependencies (`typer`, `cookiecutter`,
+  `python-slugify`, `PyYAML`, `Jinja2`, `black` and `uv`) are now in the `cli`
+  extra, so modules no longer install them. To use the `sekoia-automation`
+  command, install `sekoia-automation-sdk[cli]`.
 
 ## 1.28.1 - 2026-11-26
 

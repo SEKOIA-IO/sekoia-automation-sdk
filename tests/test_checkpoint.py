@@ -242,9 +242,10 @@ def test_checkpoint_datetime_with_lock(storage, patch_datetime_now, fake_time):
 def test_checkpoint_timestamp_nanoseconds(storage, patch_datetime_now, fake_time):
     check = CheckpointTimestamp(path=storage, time_unit=TimeUnit.NANOSECOND)
 
-    timestamp = round(fake_time.timestamp() * 1_000_000)
-    check.offset = timestamp
-    assert check.offset == timestamp
+    # 2022-11-05T11:59:59Z, written independently of the conversion under test
+    nanoseconds = 1_667_649_599_000_000_000
+    assert check.to_datetime(nanoseconds) == fake_time
+    assert check.from_datetime(fake_time) == nanoseconds
 
 
 def test_checkpoint_timestamp_invalid_unit(storage):

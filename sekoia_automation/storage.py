@@ -136,10 +136,12 @@ class _SharedJSONState:
     opened on that file.
     """
 
-    __slots__ = ("__weakref__", "data", "lock")
+    __slots__ = ("__weakref__", "data", "loaded", "lock")
 
     def __init__(self) -> None:
         self.data: dict = {}
+        # Whether the file was read, even if it was missing or empty
+        self.loaded = False
         self.lock = threading.RLock()
 
 
@@ -210,16 +212,21 @@ class PersistentJSON:
     )
     def load(self):
         with self._state.lock:
-            if not self._data and self._filepath.is_file():
-                with self._filepath.open("r") as fd:
+            if self._state.loaded:
+                return
+
+            if self._filepath.is_file():
+                with self._filepath.open("rb") as fd:
                     try:
-                        self._data = orjson.loads(fd.read().encode("utf-8"))
+                        self._data = orjson.loads(fd.read())
                     except JSONDecodeError:
                         logger.warning(
                             "Invalid JSON content in {filepath}, starting empty",
                             filepath=str(self._filepath),
                         )
                         self._data = {}
+
+            self._state.loaded = True
 
     @retry(
         reraise=True,

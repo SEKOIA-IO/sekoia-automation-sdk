@@ -203,7 +203,7 @@ def test_persistentjson_instances_on_other_files_do_not_share_data(storage):
 
 def test_persistentjson_shared_state_does_not_reread_s3():
     path = S3Path("/bucket/context.json")
-    opener = mock.mock_open(read_data='{"key": "value"}')
+    opener = mock.mock_open(read_data=b'{"key": "value"}')
     with (
         mock.patch.object(S3Path, "is_file", return_value=True) as is_file,
         mock.patch.object(S3Path, "open", opener),
@@ -217,7 +217,7 @@ def test_persistentjson_shared_state_does_not_reread_s3():
                 assert cache["key"] == "value"
                 assert cache["first"] is True
 
-    read_calls = [c for c in opener.call_args_list if c.args[0] == "r"]
+    read_calls = [c for c in opener.call_args_list if c.args[0] == "rb"]
     assert len(read_calls) == 1
     assert is_file.call_count == 1
 
@@ -284,3 +284,36 @@ def test_persistentjson_releases_lock_when_load_fails(storage):
     thread.start()
     thread.join()
     assert acquired == [True]
+
+
+def test_persistentjson_nested_contexts_on_empty_file(storage):
+    (storage / "test.json").write_text("{}")
+    first = PersistentJSON("test.json", data_path=storage)
+    second = PersistentJSON("test.json", data_path=storage)
+
+    with first as outer:
+        with second as inner:
+            inner["inner"] = 1
+        outer["outer"] = 2
+
+    assert json.loads((storage / "test.json").read_text()) == {
+        "inner": 1,
+        "outer": 2,
+    }
+
+
+def test_persistentjson_reads_missing_file_once(storage):
+    persistent = PersistentJSON("test.json", data_path=storage)
+    with mock.patch.object(Path, "is_file", return_value=False) as is_file:
+        for _ in range(3):
+            with persistent as cache:
+                assert cache == {}
+
+    assert is_file.call_count == 1
+
+
+def test_persistentjson_invalid_utf8(storage):
+    (storage / "test.json").write_bytes(b"\xff\xfe{}")
+
+    with PersistentJSON("test.json", data_path=storage) as cache:
+        assert cache == {}

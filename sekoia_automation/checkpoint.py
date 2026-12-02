@@ -174,7 +174,7 @@ class CheckpointTimestamp(CheckpointDatetimeBase):
             multiplier = 1_000.0
 
         elif self._time_unit == TimeUnit.NANOSECOND:
-            multiplier = 1_000_000.0
+            multiplier = 1_000_000_000.0
 
         else:
             raise ValueError("There is no such time unit")

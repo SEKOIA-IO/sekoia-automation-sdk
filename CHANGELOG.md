@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Added
+
+- `sync-library` synchronizes the HWL documents of a module: the YAML files of
+  `hwl/connections`, `hwl/tables` and `hwl/dialects` become the whole set of
+  documents of the module on Symphony, so the documents removed from the module
+  are deleted. Where Symphony has no HWL runtime to validate them, or does not
+  support HWL documents, the documents are left as they are, with a warning, and
+  the rest of the module is still synchronized.
+
+### Changed
+
+- HWL actions move from `action_*.yml` files at the root of a module to
+  `hwl/actions/<name>.yml`, where `<name>` is made of lowercase letters, digits
+  and underscores. Their Docker parameters are their path in the module (e.g.
+  `hwl/actions/get_track.yml`). `sync-library` fails on a module that still has
+  HWL actions at its root, or on any other file in `hwl`.
+
 ### Fixed
 
 - `sync-library` clears the feature flags of a connector whose JSON no longer

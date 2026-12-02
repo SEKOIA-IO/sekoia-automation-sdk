@@ -1,12 +1,16 @@
 import json
+import re
 from base64 import b64encode
 from collections.abc import Collection
 from pathlib import Path
+from typing import NoReturn
 
 import typer
 import yaml
 from rich import print
 from slugify import slugify
+
+from . import constants
 
 
 def load_json_objects(module_path: Path, prefix: str) -> list:
@@ -74,11 +78,12 @@ def hwl_action_to_payload(
     """Build the action object expected by the Playbook API from an HWL workflow
 
     The inputs and outputs of the workflow become the arguments and the results
-    of the action, and its file name the Docker parameters
+    of the action, and its path the Docker parameters
 
     Args:
         workflow (dict): Content of the HWL action file
-        filename (str): Name of the HWL action file
+        filename (str): Path of the HWL action file in the module, which is its
+            path in the HWL image
         docker_image (str): The docker image running the HWL actions of the module
         module_properties (Collection[str]): Names of the module configuration
             properties; the matching inputs are not arguments, the HWL runtime
@@ -141,10 +146,51 @@ def hwl_action_to_payload(
     return action
 
 
+def _exit_invalid_hwl(message: str) -> NoReturn:
+    print(f"[bold red][!] {message}")
+    raise typer.Exit(code=1)
+
+
+def list_hwl_files(module_path: Path) -> dict[str, list[Path]]:
+    """List the HWL files of a module, by directory of `hwl`
+
+    Every file of `hwl` must be a YAML file of one of its known directories:
+    `actions` and the directories of the HWL documents. Hidden files are ignored.
+
+    Args:
+        module_path (Path): Path of the module
+
+    Returns:
+        dict[str, list[Path]]: The sorted files of each directory that has some
+
+    Raises:
+        typer.Exit: If a file of `hwl` is elsewhere, or is not a YAML file
+    """
+    root = module_path / constants.HWL_DIRECTORY
+    if not root.is_dir():
+        return {}
+
+    directories = [constants.HWL_ACTIONS_DIRECTORY, *constants.HWL_DOCUMENT_KINDS]
+    files: dict[str, list[Path]] = {}
+    for path in sorted(root.rglob("*")):
+        relative = path.relative_to(root)
+        if path.is_dir() or any(part.startswith(".") for part in relative.parts):
+            continue
+        directory = relative.parts[0] if len(relative.parts) == 2 else None
+        if directory not in directories or path.suffix not in constants.HWL_SUFFIXES:
+            _exit_invalid_hwl(
+                f"{constants.HWL_DIRECTORY}/{relative.as_posix()} is not an HWL file: "
+                "they are the YAML files of "
+                + ", ".join(f"{constants.HWL_DIRECTORY}/{d}" for d in directories)
+            )
+        files.setdefault(directory, []).append(path)
+    return files
+
+
 def load_hwl_actions(
     module_path: Path, docker_image: str, module_properties: Collection[str] = ()
 ) -> list:
-    """Load YAML files representing the HWL actions linked to a module
+    """Load the HWL workflows of `hwl/actions` as actions of the module
 
     Args:
         module_path (Path): Path of the parent module
@@ -154,23 +200,70 @@ def load_hwl_actions(
 
     Returns:
         list: List of HWL actions related to the parent module
-    """
-    actions = []
 
-    for filename in sorted(module_path.glob("action_*.yml")):
+    Raises:
+        typer.Exit: If an HWL file is misplaced or invalid, or if the module still
+            has HWL actions at its root
+    """
+    misplaced = sorted(module_path.glob("action_*.yml"))
+    if misplaced:
+        _exit_invalid_hwl(
+            f"HWL actions belong to {constants.HWL_DIRECTORY}/"
+            f"{constants.HWL_ACTIONS_DIRECTORY}: move "
+            + ", ".join(path.name for path in misplaced)
+        )
+
+    actions = []
+    files = list_hwl_files(module_path).get(constants.HWL_ACTIONS_DIRECTORY, [])
+    for path in files:
+        relative = path.relative_to(module_path).as_posix()
+        if not re.fullmatch(constants.HWL_ACTION_FILE_PATTERN, path.stem):
+            _exit_invalid_hwl(
+                f"HWL action {relative}: the file name must match "
+                f"{constants.HWL_ACTION_FILE_PATTERN}"
+            )
         try:
-            with filename.open() as fd:
+            with path.open() as fd:
                 workflow = yaml.safe_load(fd)
         except yaml.YAMLError as e:
-            print(f"[bold red][!] HWL action {filename.name} is not valid YAML: {e}")
-            raise typer.Exit(code=1)
+            _exit_invalid_hwl(f"HWL action {relative} is not valid YAML: {e}")
+        # The HWL image holds the files of the module at the same paths
         actions.append(
-            hwl_action_to_payload(
-                workflow, filename.name, docker_image, module_properties
-            )
+            hwl_action_to_payload(workflow, relative, docker_image, module_properties)
         )
 
     return actions
+
+
+def load_hwl_documents(module_path: Path) -> list[dict]:
+    """Load the HWL documents of a module, as the Playbook API expects them
+
+    The documents are the connection, tables and dialects of the module, whose
+    kind is given by their directory. They are sent as written: Symphony
+    validates them.
+
+    Args:
+        module_path (Path): Path of the module
+
+    Returns:
+        list[dict]: The path, kind and YAML text of each document
+
+    Raises:
+        typer.Exit: If an HWL file is misplaced, or a document is not UTF-8 text
+    """
+    documents = []
+    for directory, paths in list_hwl_files(module_path).items():
+        kind = constants.HWL_DOCUMENT_KINDS.get(directory)
+        if kind is None:
+            continue
+        for path in paths:
+            relative = path.relative_to(module_path).as_posix()
+            try:
+                source = path.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                _exit_invalid_hwl(f"HWL document {relative} is not UTF-8 text")
+            documents.append({"path": relative, "kind": kind, "source": source})
+    return sorted(documents, key=lambda document: document["path"])
 
 
 def set_docker(manifests: list, module_docker_image: str) -> list:

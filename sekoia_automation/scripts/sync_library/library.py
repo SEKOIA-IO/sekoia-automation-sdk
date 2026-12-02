@@ -193,6 +193,92 @@ class SyncLibrary:
                     raise typer.Exit(code=1)
                 print("Updated")
 
+    def sync_hwl_documents(self, module_name: str, module_uuid: str, documents: list):
+        """Replace the HWL documents of a module with the given ones
+
+        The documents left out are deleted on Symphony, so a module without
+        documents is synchronized too. Symphony validates a new or changed set with
+        its HWL runtime. Where none is deployed, or where Symphony does not support
+        HWL documents, the documents are left as they are with a warning. Errors are
+        printed and do not stop the synchronization.
+
+        Args:
+            module_name (str): Name of the module
+            module_uuid (str): UUID of the module
+            documents (list): The path, kind and YAML text of each document
+        """
+        response = requests.put(
+            urljoin(self.playbook_url, "modules", module_uuid, "hwl"),
+            json={"documents": documents},
+            headers=self.headers,
+        )
+        if response.ok:
+            if documents:
+                paths = ", ".join(document["path"] for document in documents)
+                print(f"\t{module_name}/hwl")
+                print(f"[green]\t\tSynchronized: {paths}[/green]")
+                print()
+            return
+
+        error = self._error_of(response)
+        unsupported = (
+            response.status_code == 404
+            and error.get("code") != constants.MODULE_NOT_FOUND_CODE
+        )
+        # A Symphony that predates HWL documents has none to delete
+        if unsupported and not documents:
+            return
+        print(f"\t{module_name}/hwl")
+        if error.get("code") == constants.HWL_RUNTIME_UNAVAILABLE_CODE:
+            print(
+                "[yellow]\t\tHWL documents not synchronized: "
+                "no HWL runtime available to validate them[/yellow]"
+            )
+        elif unsupported:
+            print(
+                "[yellow]\t\tHWL documents not synchronized: "
+                "this Symphony does not support them[/yellow]"
+            )
+        else:
+            message = error.get("message") or response.text
+            details = [message] + [
+                self._format_diagnostic(diagnostic)
+                for diagnostic in error.get("context", {}).get("diagnostics", [])
+                if isinstance(diagnostic, dict)
+            ]
+            self.pprint(
+                created=[],
+                updated=[],
+                up_to_date=[],
+                errors=[f"{{{response.status_code} - {'; '.join(details)}}}"],
+                nb_tabs=2,
+            )
+        print()
+
+    @staticmethod
+    def _error_of(response: requests.Response) -> dict:
+        """The JSON error of a response, empty when it has none"""
+        try:
+            error = response.json()
+        except ValueError:
+            return {}
+        return error if isinstance(error, dict) else {}
+
+    @staticmethod
+    def _format_diagnostic(diagnostic: dict) -> str:
+        """A diagnostic of an HWL document, as `path:line:column: code message`"""
+        location = ":".join(
+            str(diagnostic[key])
+            for key in ("path", "line", "column")
+            if diagnostic.get(key) is not None
+        )
+        text = " ".join(
+            str(diagnostic[key])
+            for key in ("code", "message")
+            if diagnostic.get(key) is not None
+        )
+        return f"{location}: {text}" if location else text
+
     def load_actions(self, module_path: Path) -> list:
         """Load JSON files representing the actions linked to a module"""
         return module_files.load_actions(module_path)
@@ -232,15 +318,15 @@ class SyncLibrary:
         )
 
     def load_module(self, module_path: Path):
-        """Sync a module and its components (triggers, actions, HWL actions,
-        connectors) using Playbook API
+        """Sync a module and its components (HWL documents, triggers, actions, HWL
+        actions, connectors) using Playbook API
 
         Args:
             module_path (Path): Path to module to be synced
 
         Raises:
             typer.Exit: If a docker image is not available on the registry, or an
-                HWL action is invalid
+                HWL file is misplaced or invalid
         """
         manifest_path = module_path / "manifest.json"
 
@@ -261,11 +347,15 @@ class SyncLibrary:
         hwl_actions = module_files.load_hwl_actions(
             module_path, hwl_docker_image, module_properties
         )
+        hwl_documents = module_files.load_hwl_documents(module_path)
 
         if self.registry_check:
-            # The image of the module is not built if it only has HWL actions
-            if (triggers or connectors or actions or not hwl_actions) and (
-                not self.check_image_on_registry(docker_name, module_info["version"])
+            # The image of the module is not built if it only has HWL files
+            needs_module_image = bool(triggers or connectors or actions) or not (
+                hwl_actions or hwl_documents
+            )
+            if needs_module_image and not self.check_image_on_registry(
+                docker_name, module_info["version"]
             ):
                 self._exit_image_not_available(module_docker_image)
             if hwl_actions and not self.check_image_on_registry(
@@ -288,6 +378,8 @@ class SyncLibrary:
             module_info["changelog"] = module_changelog
 
         self.sync_module(module_info)
+        # After the module: the connection must fit its configuration
+        self.sync_hwl_documents(module_name, module_uuid, hwl_documents)
         if triggers:
             self.sync_list(
                 module_name=module_name,

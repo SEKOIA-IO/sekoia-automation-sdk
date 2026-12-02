@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import threading
 import uuid
 from pathlib import Path, PosixPath, WindowsPath
 from unittest import mock
@@ -173,3 +174,113 @@ def test_get_s3_data_path(tls_storage):
             "endpoint_url": "https://aws-fake_url.com",
             "verify": Path(tls_storage).joinpath("ca.crt"),
         }
+
+
+def test_persistentjson_instances_on_same_file_share_data(storage):
+    (storage / "sub").mkdir()
+    first = PersistentJSON("test.json", data_path=storage)
+    second = PersistentJSON(storage / "sub" / ".." / "test.json")
+
+    with first as cache:
+        cache["first"] = 1
+    with second as cache:
+        cache["second"] = 2
+    with first as cache:
+        cache["first"] = 3
+
+    assert json.loads((storage / "test.json").read_text()) == {
+        "first": 3,
+        "second": 2,
+    }
+
+
+def test_persistentjson_instances_on_other_files_do_not_share_data(storage):
+    with PersistentJSON("a.json", data_path=storage) as cache:
+        cache["key"] = "a"
+    with PersistentJSON("b.json", data_path=storage) as cache:
+        assert cache == {}
+
+
+def test_persistentjson_shared_state_does_not_reread_s3():
+    path = S3Path("/bucket/context.json")
+    opener = mock.mock_open(read_data='{"key": "value"}')
+    with (
+        mock.patch.object(S3Path, "is_file", return_value=True) as is_file,
+        mock.patch.object(S3Path, "open", opener),
+    ):
+        first = PersistentJSON(path)
+        second = PersistentJSON(S3Path("/bucket/context.json"))
+        for _ in range(3):
+            with first as cache:
+                cache["first"] = True
+            with second as cache:
+                assert cache["key"] == "value"
+                assert cache["first"] is True
+
+    read_calls = [c for c in opener.call_args_list if c.args[0] == "r"]
+    assert len(read_calls) == 1
+    assert is_file.call_count == 1
+
+
+def test_persistentjson_invalid_content(storage):
+    (storage / "test.json").write_text("not json")
+
+    with PersistentJSON("test.json", data_path=storage) as cache:
+        assert cache == {}
+
+
+def test_get_s3_data_path_missing_bucket(tls_storage):
+    mocked = dict(
+        AWS_BUCKET_NAME="bucket",
+        AWS_ACCESS_KEY_ID="access_key",
+        AWS_SECRET_ACCESS_KEY="secret",
+        AWS_DEFAULT_REGION="fr",
+        AWS_S3_ENDPOINT_URL="https://aws-fake_url.com",
+    )
+    get_s3_data_path.cache_clear()
+    with (
+        mock.patch.dict(os.environ, mocked),
+        mock.patch("boto3.resource"),
+        mock.patch.object(S3Path, "exists", return_value=False),
+        mock.patch("time.sleep"),
+        pytest.raises(ValueError, match="Bucket doesn't exist"),
+    ):
+        get_s3_data_path()
+    get_s3_data_path.cache_clear()
+
+
+def test_get_data_path_for_s3_storage(config_storage):
+    write_config_file(config_storage / "file_backend", "S3")
+    get_data_path.cache_clear()
+    try:
+        with mock.patch(
+            "sekoia_automation.storage.get_s3_data_path",
+            return_value=S3Path("/bucket"),
+        ):
+            assert get_data_path() == S3Path("/bucket")
+    finally:
+        get_data_path.cache_clear()
+
+
+def test_persistentjson_releases_lock_when_load_fails(storage):
+    persistent = PersistentJSON("test.json", data_path=storage)
+    with (
+        mock.patch.object(Path, "is_file", side_effect=OSError("unavailable")),
+        mock.patch("time.sleep"),
+        pytest.raises(OSError, match="unavailable"),
+    ):
+        with persistent:
+            pass  # pragma: no cover
+
+    # Another thread can start a transaction on the file
+    acquired: list[bool] = []
+
+    def start_transaction():
+        acquired.append(persistent._state.lock.acquire(timeout=1))
+        if acquired[-1]:
+            persistent._state.lock.release()
+
+    thread = threading.Thread(target=start_transaction)
+    thread.start()
+    thread.join()
+    assert acquired == [True]

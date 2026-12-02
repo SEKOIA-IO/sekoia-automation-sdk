@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## 1.29.2 - 2026-12-04
+
+### Fixed
+
+- Share one in-memory copy and one lock per file between `PersistentJSON`
+  instances, so checkpoints on the same `context.json` no longer overwrite
+  each other's offsets and resume from `start_at` after a restart
+- Log a warning when a checkpoint finds no saved offset and starts from
+  `start_at`, and when the file of a `PersistentJSON` is not valid JSON
+- Clear, in `sync-library`, the feature flags of a connector whose JSON no
+  longer declares `feature_flags`, instead of leaving it hidden behind its old
+  flag
+
+## 1.29.1 - 2026-12-03
+
 ### Changed
 
 - Add Gitbook support in the documentation generator for automation modules

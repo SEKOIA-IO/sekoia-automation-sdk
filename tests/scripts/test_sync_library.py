@@ -6,6 +6,7 @@ from tempfile import mkdtemp
 from unittest.mock import patch
 
 import pytest
+import requests
 import requests_mock
 import typer
 import yaml
@@ -66,11 +67,12 @@ def test_no_module_success(tmp_module, module, action, trigger, connector, **kwa
         "GET", re.compile(f"{SYMPOHNY_URL}.*"), status_code=200, json={}
     )
     kwargs["m"].register_uri("PATCH", re.compile(f"{SYMPOHNY_URL}.*"))
+    kwargs["m"].register_uri("PUT", re.compile(f"{SYMPOHNY_URL}.*"))
     sync_lib = SyncLibrary(SYMPOHNY_URL, API_KEY, tmp_module)
     sync_lib.execute()
 
     history = kwargs["m"].request_history
-    assert len(history) == 8
+    assert len(history) == 9
     assert history[0].method == "GET"
     assert history[0].url == f"{SYMPOHNY_URL}/modules/{module['uuid']}"
     assert history[0].headers["Authorization"] == f"Bearer {API_KEY}"
@@ -78,24 +80,27 @@ def test_no_module_success(tmp_module, module, action, trigger, connector, **kwa
     assert history[1].url == f"{SYMPOHNY_URL}/modules/{module['uuid']}"
     assert "docker" in history[1].json()
     assert history[1].headers["Authorization"] == f"Bearer {API_KEY}"
-    assert history[2].method == "GET"
-    assert history[2].url == f"{SYMPOHNY_URL}/triggers/{trigger['uuid']}"
-    assert history[2].headers["Authorization"] == f"Bearer {API_KEY}"
-    assert history[3].method == "PATCH"
+    assert history[2].method == "PUT"
+    assert history[2].url == f"{SYMPOHNY_URL}/modules/{module['uuid']}/hwl"
+    assert history[2].json() == {"documents": []}
+    assert history[3].method == "GET"
     assert history[3].url == f"{SYMPOHNY_URL}/triggers/{trigger['uuid']}"
     assert history[3].headers["Authorization"] == f"Bearer {API_KEY}"
-    assert history[4].method == "GET"
-    assert history[4].url == f"{SYMPOHNY_URL}/actions/{action['uuid']}"
+    assert history[4].method == "PATCH"
+    assert history[4].url == f"{SYMPOHNY_URL}/triggers/{trigger['uuid']}"
     assert history[4].headers["Authorization"] == f"Bearer {API_KEY}"
-    assert history[5].method == "PATCH"
+    assert history[5].method == "GET"
     assert history[5].url == f"{SYMPOHNY_URL}/actions/{action['uuid']}"
     assert history[5].headers["Authorization"] == f"Bearer {API_KEY}"
-    assert history[6].method == "GET"
-    assert history[6].url == f"{SYMPOHNY_URL}/connectors/{connector['uuid']}"
+    assert history[6].method == "PATCH"
+    assert history[6].url == f"{SYMPOHNY_URL}/actions/{action['uuid']}"
     assert history[6].headers["Authorization"] == f"Bearer {API_KEY}"
-    assert history[7].method == "PATCH"
+    assert history[7].method == "GET"
     assert history[7].url == f"{SYMPOHNY_URL}/connectors/{connector['uuid']}"
     assert history[7].headers["Authorization"] == f"Bearer {API_KEY}"
+    assert history[8].method == "PATCH"
+    assert history[8].url == f"{SYMPOHNY_URL}/connectors/{connector['uuid']}"
+    assert history[8].headers["Authorization"] == f"Bearer {API_KEY}"
 
 
 @requests_mock.Mocker(kw="m")
@@ -104,11 +109,12 @@ def test_no_module_404(tmp_module, module, action, trigger, connector, **kwargs)
         "GET", re.compile(f"{SYMPOHNY_URL}.*"), status_code=404, json={}
     )
     kwargs["m"].register_uri("POST", re.compile(f"{SYMPOHNY_URL}.*"))
+    kwargs["m"].register_uri("PUT", re.compile(f"{SYMPOHNY_URL}.*"))
     sync_lib = SyncLibrary(SYMPOHNY_URL, API_KEY, tmp_module)
     sync_lib.execute()
 
     history = kwargs["m"].request_history
-    assert len(history) == 8
+    assert len(history) == 9
     assert history[0].method == "GET"
     assert history[0].url == f"{SYMPOHNY_URL}/modules/{module['uuid']}"
     assert history[0].headers["Authorization"] == f"Bearer {API_KEY}"
@@ -116,24 +122,27 @@ def test_no_module_404(tmp_module, module, action, trigger, connector, **kwargs)
     assert history[1].url == f"{SYMPOHNY_URL}/modules"
     assert "docker" in history[1].json()
     assert history[1].headers["Authorization"] == f"Bearer {API_KEY}"
-    assert history[2].method == "GET"
-    assert history[2].url == f"{SYMPOHNY_URL}/triggers/{trigger['uuid']}"
-    assert history[2].headers["Authorization"] == f"Bearer {API_KEY}"
-    assert history[3].method == "POST"
-    assert history[3].url == f"{SYMPOHNY_URL}/triggers"
+    assert history[2].method == "PUT"
+    assert history[2].url == f"{SYMPOHNY_URL}/modules/{module['uuid']}/hwl"
+    assert history[2].json() == {"documents": []}
+    assert history[3].method == "GET"
+    assert history[3].url == f"{SYMPOHNY_URL}/triggers/{trigger['uuid']}"
     assert history[3].headers["Authorization"] == f"Bearer {API_KEY}"
-    assert history[4].method == "GET"
-    assert history[4].url == f"{SYMPOHNY_URL}/actions/{action['uuid']}"
+    assert history[4].method == "POST"
+    assert history[4].url == f"{SYMPOHNY_URL}/triggers"
     assert history[4].headers["Authorization"] == f"Bearer {API_KEY}"
-    assert history[5].method == "POST"
-    assert history[5].url == f"{SYMPOHNY_URL}/actions"
+    assert history[5].method == "GET"
+    assert history[5].url == f"{SYMPOHNY_URL}/actions/{action['uuid']}"
     assert history[5].headers["Authorization"] == f"Bearer {API_KEY}"
-    assert history[6].method == "GET"
-    assert history[6].url == f"{SYMPOHNY_URL}/connectors/{connector['uuid']}"
+    assert history[6].method == "POST"
+    assert history[6].url == f"{SYMPOHNY_URL}/actions"
     assert history[6].headers["Authorization"] == f"Bearer {API_KEY}"
-    assert history[7].method == "POST"
-    assert history[7].url == f"{SYMPOHNY_URL}/connectors"
+    assert history[7].method == "GET"
+    assert history[7].url == f"{SYMPOHNY_URL}/connectors/{connector['uuid']}"
     assert history[7].headers["Authorization"] == f"Bearer {API_KEY}"
+    assert history[8].method == "POST"
+    assert history[8].url == f"{SYMPOHNY_URL}/connectors"
+    assert history[8].headers["Authorization"] == f"Bearer {API_KEY}"
 
 
 @requests_mock.Mocker(kw="m")
@@ -142,23 +151,27 @@ def test_no_module_other_code(tmp_module, module, action, trigger, connector, **
         "GET", re.compile(f"{SYMPOHNY_URL}.*"), status_code=418, json={}
     )
     kwargs["m"].register_uri("POST", re.compile(f"{SYMPOHNY_URL}.*"))
+    kwargs["m"].register_uri("PUT", re.compile(f"{SYMPOHNY_URL}.*"))
     sync_lib = SyncLibrary(SYMPOHNY_URL, API_KEY, tmp_module)
     sync_lib.execute()
 
     history = kwargs["m"].request_history
-    assert len(history) == 4
+    assert len(history) == 5
     assert history[0].method == "GET"
     assert history[0].url == f"{SYMPOHNY_URL}/modules/{module['uuid']}"
     assert history[0].headers["Authorization"] == f"Bearer {API_KEY}"
-    assert history[1].method == "GET"
-    assert history[1].url == f"{SYMPOHNY_URL}/triggers/{trigger['uuid']}"
-    assert history[1].headers["Authorization"] == f"Bearer {API_KEY}"
+    assert history[1].method == "PUT"
+    assert history[1].url == f"{SYMPOHNY_URL}/modules/{module['uuid']}/hwl"
+    assert history[1].json() == {"documents": []}
     assert history[2].method == "GET"
-    assert history[2].url == f"{SYMPOHNY_URL}/actions/{action['uuid']}"
+    assert history[2].url == f"{SYMPOHNY_URL}/triggers/{trigger['uuid']}"
     assert history[2].headers["Authorization"] == f"Bearer {API_KEY}"
     assert history[3].method == "GET"
-    assert history[3].url == f"{SYMPOHNY_URL}/connectors/{connector['uuid']}"
+    assert history[3].url == f"{SYMPOHNY_URL}/actions/{action['uuid']}"
     assert history[3].headers["Authorization"] == f"Bearer {API_KEY}"
+    assert history[4].method == "GET"
+    assert history[4].url == f"{SYMPOHNY_URL}/connectors/{connector['uuid']}"
+    assert history[4].headers["Authorization"] == f"Bearer {API_KEY}"
 
 
 @requests_mock.Mocker(kw="m")
@@ -167,11 +180,12 @@ def test_with_module(tmp_module, module, action, trigger, connector, **kwargs):
         "GET", re.compile(f"{SYMPOHNY_URL}.*"), status_code=200, json={}
     )
     kwargs["m"].register_uri("PATCH", re.compile(f"{SYMPOHNY_URL}.*"))
+    kwargs["m"].register_uri("PUT", re.compile(f"{SYMPOHNY_URL}.*"))
     sync_lib = SyncLibrary(SYMPOHNY_URL, API_KEY, tmp_module, module="sample_module")
     sync_lib.execute()
 
     history = kwargs["m"].request_history
-    assert len(history) == 8
+    assert len(history) == 9
     assert history[0].method == "GET"
     assert history[0].url == f"{SYMPOHNY_URL}/modules/{module['uuid']}"
     assert history[0].headers["Authorization"] == f"Bearer {API_KEY}"
@@ -179,24 +193,27 @@ def test_with_module(tmp_module, module, action, trigger, connector, **kwargs):
     assert history[1].url == f"{SYMPOHNY_URL}/modules/{module['uuid']}"
     assert history[1].headers["Authorization"] == f"Bearer {API_KEY}"
     assert "docker" in history[1].json()
-    assert history[2].method == "GET"
-    assert history[2].url == f"{SYMPOHNY_URL}/triggers/{trigger['uuid']}"
-    assert history[2].headers["Authorization"] == f"Bearer {API_KEY}"
-    assert history[3].method == "PATCH"
+    assert history[2].method == "PUT"
+    assert history[2].url == f"{SYMPOHNY_URL}/modules/{module['uuid']}/hwl"
+    assert history[2].json() == {"documents": []}
+    assert history[3].method == "GET"
     assert history[3].url == f"{SYMPOHNY_URL}/triggers/{trigger['uuid']}"
     assert history[3].headers["Authorization"] == f"Bearer {API_KEY}"
-    assert history[4].method == "GET"
-    assert history[4].url == f"{SYMPOHNY_URL}/actions/{action['uuid']}"
+    assert history[4].method == "PATCH"
+    assert history[4].url == f"{SYMPOHNY_URL}/triggers/{trigger['uuid']}"
     assert history[4].headers["Authorization"] == f"Bearer {API_KEY}"
-    assert history[5].method == "PATCH"
+    assert history[5].method == "GET"
     assert history[5].url == f"{SYMPOHNY_URL}/actions/{action['uuid']}"
     assert history[5].headers["Authorization"] == f"Bearer {API_KEY}"
-    assert history[6].method == "GET"
-    assert history[6].url == f"{SYMPOHNY_URL}/connectors/{connector['uuid']}"
+    assert history[6].method == "PATCH"
+    assert history[6].url == f"{SYMPOHNY_URL}/actions/{action['uuid']}"
     assert history[6].headers["Authorization"] == f"Bearer {API_KEY}"
-    assert history[7].method == "PATCH"
+    assert history[7].method == "GET"
     assert history[7].url == f"{SYMPOHNY_URL}/connectors/{connector['uuid']}"
     assert history[7].headers["Authorization"] == f"Bearer {API_KEY}"
+    assert history[8].method == "PATCH"
+    assert history[8].url == f"{SYMPOHNY_URL}/connectors/{connector['uuid']}"
+    assert history[8].headers["Authorization"] == f"Bearer {API_KEY}"
 
 
 def test_with_module_invalid_name():
@@ -497,19 +514,26 @@ stages:
 """
 
 
+def write_hwl_file(module_path: Path, relative: str, content: str) -> Path:
+    path = module_path / "hwl" / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+    return path
+
+
 @pytest.fixture
 def hwl_module(tmp_path, module):
     """A module made of HWL actions only"""
     module_path = tmp_path / "hwl_module"
     module_path.mkdir()
     (module_path / "manifest.json").write_text(json.dumps(module))
-    (module_path / "action_get_track.yml").write_text(HWL_ACTION)
+    write_hwl_file(module_path, "actions/get_track.yml", HWL_ACTION)
     return module_path
 
 
 def test_hwl_action_to_payload():
     payload = module_files.hwl_action_to_payload(
-        yaml.safe_load(HWL_ACTION), "action_get_track.yml", "image:1.0"
+        yaml.safe_load(HWL_ACTION), "hwl/actions/get_track.yml", "image:1.0"
     )
 
     assert payload == {
@@ -517,7 +541,7 @@ def test_hwl_action_to_payload():
         "name": "Get track",
         "description": "Get a track",
         "docker": "image:1.0",
-        "docker_parameters": "action_get_track.yml",
+        "docker_parameters": "hwl/actions/get_track.yml",
         "slug": "get-track",
         "arguments": {
             "type": "object",
@@ -540,13 +564,16 @@ def test_hwl_action_to_payload_missing_field(missing):
     del workflow[missing]
 
     with pytest.raises(typer.Exit):
-        module_files.hwl_action_to_payload(workflow, "action_get_track.yml", "image")
+        module_files.hwl_action_to_payload(
+            workflow, "hwl/actions/get_track.yml", "image"
+        )
 
 
 def test_load_hwl_module(hwl_module, module, requests_mock):
     version = module["version"]
     requests_mock.get(f"{SYMPOHNY_URL}/modules/{module['uuid']}", status_code=404)
     requests_mock.post(f"{SYMPOHNY_URL}/modules")
+    requests_mock.put(f"{SYMPOHNY_URL}/modules/{module['uuid']}/hwl")
     action_uuid = "4c5b9d1e-9a3c-4d0e-8f43-3c1b2a7e9f10"
     requests_mock.get(f"{SYMPOHNY_URL}/actions/{action_uuid}", status_code=404)
     post_action = requests_mock.post(f"{SYMPOHNY_URL}/actions")
@@ -557,7 +584,7 @@ def test_load_hwl_module(hwl_module, module, requests_mock):
     docker_name = lib._get_module_docker_name(module)
     action = post_action.last_request.json()
     assert action["docker"] == f"{docker_name}-hwl:{version}"
-    assert action["docker_parameters"] == "action_get_track.yml"
+    assert action["docker_parameters"] == "hwl/actions/get_track.yml"
     assert action["module_uuid"] == module["uuid"]
 
 
@@ -582,7 +609,7 @@ def test_registry_check_hwl_only_module(hwl_module, module, requests_mock):
 def test_registry_check_mixed_module(tmp_module, module, requests_mock):
     """Both images are checked when the module has both kinds of actions"""
     module_path = tmp_module / "sample_module"
-    (module_path / "action_get_track.yml").write_text(HWL_ACTION)
+    write_hwl_file(module_path, "actions/get_track.yml", HWL_ACTION)
     lib = SyncLibrary(
         SYMPOHNY_URL, API_KEY, tmp_module, registry_check=True, registry_pat=PAT
     )
@@ -606,20 +633,20 @@ def test_registry_check_mixed_module(tmp_module, module, requests_mock):
 
 
 def test_load_hwl_actions_invalid(tmp_path):
-    (tmp_path / "action_bad.yml").write_text("name: [unclosed")
+    write_hwl_file(tmp_path, "actions/bad.yml", "name: [unclosed")
     with pytest.raises(typer.Exit):
         module_files.load_hwl_actions(tmp_path, "image")
 
     workflow = yaml.safe_load(HWL_ACTION)
     workflow["inputs"]["slug"] = None
     with pytest.raises(typer.Exit):
-        module_files.hwl_action_to_payload(workflow, "action_bad.yml", "image")
+        module_files.hwl_action_to_payload(workflow, "hwl/actions/bad.yml", "image")
 
 
 def test_hwl_action_to_payload_skips_module_properties():
     payload = module_files.hwl_action_to_payload(
         yaml.safe_load(HWL_ACTION),
-        "action_get_track.yml",
+        "hwl/actions/get_track.yml",
         "image:1.0",
         module_properties={"token", "base_url"},
     )
@@ -635,6 +662,7 @@ def test_load_hwl_module_skips_manifest_properties(hwl_module, module, requests_
     (hwl_module / "manifest.json").write_text(json.dumps(manifest))
     requests_mock.get(f"{SYMPOHNY_URL}/modules/{module['uuid']}", status_code=404)
     requests_mock.post(f"{SYMPOHNY_URL}/modules")
+    requests_mock.put(f"{SYMPOHNY_URL}/modules/{module['uuid']}/hwl")
     action_uuid = "4c5b9d1e-9a3c-4d0e-8f43-3c1b2a7e9f10"
     requests_mock.get(f"{SYMPOHNY_URL}/actions/{action_uuid}", status_code=404)
     post_action = requests_mock.post(f"{SYMPOHNY_URL}/actions")
@@ -652,4 +680,283 @@ def test_hwl_action_to_payload_not_a_mapping(key):
     workflow[key] = ["a", "b"]
 
     with pytest.raises(typer.Exit):
-        module_files.hwl_action_to_payload(workflow, "action_bad.yml", "image")
+        module_files.hwl_action_to_payload(workflow, "hwl/actions/bad.yml", "image")
+
+
+HWL_CONNECTION = """
+hwl: "1.1"
+kind: connection
+name: example
+config:
+  token: {type: string, secret: true}
+base_url: https://api.example.test
+auth:
+  bearer: {token: "{{ config.token }}"}
+"""
+
+
+def test_load_hwl_actions_at_the_root(hwl_module):
+    (hwl_module / "action_get_track.yml").write_text(HWL_ACTION)
+
+    with pytest.raises(typer.Exit):
+        module_files.load_hwl_actions(hwl_module, "image")
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "get_track.yml",
+        "workflows/get_track.yml",
+        "actions/get_track.json",
+        "tables/nested/agents.yml",
+    ],
+)
+def test_misplaced_hwl_files(tmp_path, relative):
+    write_hwl_file(tmp_path, relative, HWL_ACTION)
+
+    with pytest.raises(typer.Exit):
+        module_files.load_hwl_documents(tmp_path)
+
+
+@pytest.mark.parametrize("name", ["Get_track", "get-track", "1_track"])
+def test_hwl_action_file_name(tmp_path, name):
+    write_hwl_file(tmp_path, f"actions/{name}.yml", HWL_ACTION)
+
+    with pytest.raises(typer.Exit):
+        module_files.load_hwl_actions(tmp_path, "image")
+
+
+def test_load_hwl_documents(hwl_module):
+    write_hwl_file(hwl_module, "tables/agents.yaml", "kind: table")
+    write_hwl_file(hwl_module, "connections/example.yml", HWL_CONNECTION)
+    write_hwl_file(hwl_module, "dialects/kql.yml", "kind: dialect")
+    write_hwl_file(hwl_module, "tables/.agents.yml.swp", "ignored")
+
+    assert module_files.load_hwl_documents(hwl_module) == [
+        {
+            "path": "hwl/connections/example.yml",
+            "kind": "connection",
+            "source": HWL_CONNECTION,
+        },
+        {"path": "hwl/dialects/kql.yml", "kind": "dialect", "source": "kind: dialect"},
+        {"path": "hwl/tables/agents.yaml", "kind": "table", "source": "kind: table"},
+    ]
+
+
+def test_load_hwl_documents_not_utf8(tmp_path):
+    path = write_hwl_file(tmp_path, "tables/agents.yml", "")
+    path.write_bytes(b"\xff\xfe")
+
+    with pytest.raises(typer.Exit):
+        module_files.load_hwl_documents(tmp_path)
+
+
+def test_sync_hwl_documents(hwl_module, module, requests_mock):
+    write_hwl_file(hwl_module, "connections/example.yml", HWL_CONNECTION)
+    requests_mock.get(f"{SYMPOHNY_URL}/modules/{module['uuid']}", status_code=404)
+    requests_mock.post(f"{SYMPOHNY_URL}/modules")
+    put = requests_mock.put(
+        f"{SYMPOHNY_URL}/modules/{module['uuid']}/hwl", json={"items": [], "total": 1}
+    )
+    requests_mock.get(re.compile(f"{SYMPOHNY_URL}/actions/.*"), status_code=404)
+    requests_mock.post(f"{SYMPOHNY_URL}/actions")
+
+    SyncLibrary(SYMPOHNY_URL, API_KEY, hwl_module.parent).load_module(hwl_module)
+
+    assert put.last_request.headers["Authorization"] == f"Bearer {API_KEY}"
+    assert put.last_request.json() == {
+        "documents": [
+            {
+                "path": "hwl/connections/example.yml",
+                "kind": "connection",
+                "source": HWL_CONNECTION,
+            }
+        ]
+    }
+    # The documents are synchronized once the module exists
+    methods = [(r.method, r.path) for r in requests_mock.request_history]
+    assert methods.index(("POST", "/v1/symphony/modules")) < methods.index(
+        ("PUT", f"/v1/symphony/modules/{module['uuid']}/hwl")
+    )
+
+
+def test_sync_hwl_documents_without_runtime(hwl_module, module, requests_mock, capsys):
+    write_hwl_file(hwl_module, "connections/example.yml", HWL_CONNECTION)
+    requests_mock.get(f"{SYMPOHNY_URL}/modules/{module['uuid']}", status_code=404)
+    requests_mock.post(f"{SYMPOHNY_URL}/modules")
+    requests_mock.put(
+        f"{SYMPOHNY_URL}/modules/{module['uuid']}/hwl",
+        status_code=503,
+        json={"code": "SYM290", "message": "The HWL runtime is unavailable"},
+    )
+    requests_mock.get(re.compile(f"{SYMPOHNY_URL}/actions/.*"), status_code=404)
+    post_action = requests_mock.post(f"{SYMPOHNY_URL}/actions")
+
+    SyncLibrary(SYMPOHNY_URL, API_KEY, hwl_module.parent).load_module(hwl_module)
+
+    assert "no HWL runtime available" in " ".join(capsys.readouterr().out.split())
+    # The rest of the module is still synchronized
+    assert post_action.call_count == 1
+
+
+def test_sync_hwl_documents_invalid(module, requests_mock, capsys):
+    requests_mock.put(
+        f"{SYMPOHNY_URL}/modules/{module['uuid']}/hwl",
+        status_code=400,
+        json={
+            "code": "SYM284",
+            "message": "The HWL documents are invalid",
+            "context": {
+                "diagnostics": [
+                    {
+                        "path": "hwl/tables/agents.yml",
+                        "line": 3,
+                        "column": 5,
+                        "code": "E104",
+                        "severity": "error",
+                        "message": "unknown key",
+                    }
+                ]
+            },
+        },
+    )
+    documents = [{"path": "hwl/tables/agents.yml", "kind": "table", "source": "x"}]
+
+    SyncLibrary(SYMPOHNY_URL, API_KEY, Path(".")).sync_hwl_documents(
+        module["name"], module["uuid"], documents
+    )
+
+    out = " ".join(capsys.readouterr().out.split())
+    assert "The HWL documents are invalid" in out
+    assert "hwl/tables/agents.yml:3:5: E104 unknown key" in out
+
+
+def test_sync_hwl_documents_unsupported(module, requests_mock, capsys):
+    """A Symphony that predates HWL documents gets a warning, not an error"""
+    requests_mock.put(
+        f"{SYMPOHNY_URL}/modules/{module['uuid']}/hwl",
+        status_code=404,
+        json={"message": "The requested URL was not found on the server."},
+    )
+    lib = SyncLibrary(SYMPOHNY_URL, API_KEY, Path("."))
+
+    # It has no documents to remove
+    lib.sync_hwl_documents(module["name"], module["uuid"], [])
+    assert capsys.readouterr().out == ""
+
+    documents = [{"path": "hwl/tables/agents.yml", "kind": "table", "source": "x"}]
+    lib.sync_hwl_documents(module["name"], module["uuid"], documents)
+    out = " ".join(capsys.readouterr().out.split())
+    assert "this Symphony does not support them" in out
+    assert "Error" not in out
+
+
+@pytest.mark.parametrize("documents", [[], [{"path": "p", "kind": "table"}]])
+def test_sync_hwl_documents_module_not_found(module, requests_mock, capsys, documents):
+    requests_mock.put(
+        f"{SYMPOHNY_URL}/modules/{module['uuid']}/hwl",
+        status_code=404,
+        json={"code": "SYM114", "message": "Module not found"},
+    )
+
+    SyncLibrary(SYMPOHNY_URL, API_KEY, Path(".")).sync_hwl_documents(
+        module["name"], module["uuid"], documents
+    )
+
+    out = " ".join(capsys.readouterr().out.split())
+    assert "Error: {404 - Module not found}" in out
+
+
+def test_registry_check_hwl_documents_only_module(tmp_path, module, requests_mock):
+    """A module of HWL documents only has no image to check"""
+    module_path = tmp_path / "hwl_module"
+    module_path.mkdir()
+    (module_path / "manifest.json").write_text(json.dumps(module))
+    write_hwl_file(module_path, "connections/example.yml", HWL_CONNECTION)
+    requests_mock.get(f"{SYMPOHNY_URL}/modules/{module['uuid']}", status_code=404)
+    requests_mock.post(f"{SYMPOHNY_URL}/modules")
+    requests_mock.put(f"{SYMPOHNY_URL}/modules/{module['uuid']}/hwl")
+    lib = SyncLibrary(SYMPOHNY_URL, API_KEY, tmp_path, registry_check=True)
+
+    with patch.object(SyncLibrary, "check_image_on_registry") as check:
+        lib.load_module(module_path)
+
+    check.assert_not_called()
+
+
+def test_hwl_symbolic_links_refused(tmp_path):
+    outside = tmp_path / "outside.yml"
+    outside.write_text("secret: value")
+    module_path = tmp_path / "module"
+    write_hwl_file(module_path, "tables/agents.yml", "kind: table")
+    (module_path / "hwl" / "tables" / "leak.yml").symlink_to(outside)
+
+    with pytest.raises(typer.Exit):
+        module_files.load_hwl_documents(module_path)
+
+
+def test_hwl_symbolic_link_directory_refused(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "agents.yml").write_text("kind: table")
+    module_path = tmp_path / "module"
+    (module_path / "hwl").mkdir(parents=True)
+    (module_path / "hwl" / "tables").symlink_to(outside)
+
+    with pytest.raises(typer.Exit):
+        module_files.load_hwl_documents(module_path)
+
+    (module_path / "hwl" / "tables").unlink()
+    (module_path / "hwl").rmdir()
+    (module_path / "hwl").symlink_to(outside)
+    with pytest.raises(typer.Exit):
+        module_files.load_hwl_documents(module_path)
+
+
+def test_hwl_not_a_directory(tmp_path):
+    """A file named hwl must not be taken as a module without documents"""
+    (tmp_path / "hwl").write_text("")
+
+    with pytest.raises(typer.Exit):
+        module_files.load_hwl_documents(tmp_path)
+
+
+def test_hwl_hidden_directory_refused(tmp_path):
+    write_hwl_file(tmp_path, ".tables/agents.yml", "kind: table")
+
+    with pytest.raises(typer.Exit):
+        module_files.load_hwl_documents(tmp_path)
+
+
+def test_sync_hwl_documents_transport_error(module, requests_mock, capsys):
+    requests_mock.put(
+        f"{SYMPOHNY_URL}/modules/{module['uuid']}/hwl",
+        exc=requests.exceptions.ConnectTimeout,
+    )
+
+    SyncLibrary(SYMPOHNY_URL, API_KEY, Path(".")).sync_hwl_documents(
+        module["name"], module["uuid"], []
+    )
+
+    assert "Cannot synchronize the HWL documents" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        {"message": "Invalid", "context": None},
+        {"message": "Invalid", "context": {"diagnostics": None}},
+        {"message": "Invalid", "context": ["unexpected"]},
+        ["unexpected"],
+    ],
+)
+def test_sync_hwl_documents_unexpected_error(module, requests_mock, capsys, error):
+    requests_mock.put(
+        f"{SYMPOHNY_URL}/modules/{module['uuid']}/hwl", status_code=400, json=error
+    )
+
+    SyncLibrary(SYMPOHNY_URL, API_KEY, Path(".")).sync_hwl_documents(
+        module["name"], module["uuid"], []
+    )
+
+    assert "400" in capsys.readouterr().out

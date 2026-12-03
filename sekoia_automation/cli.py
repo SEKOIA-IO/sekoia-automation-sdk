@@ -3,18 +3,25 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Optional
 
-import typer
-from cookiecutter.main import cookiecutter
+try:
+    import typer
+    from cookiecutter.main import cookiecutter
 
-from sekoia_automation.scripts.action_runner import ModuleItemRunner
-from sekoia_automation.scripts.documentation.generate import (
-    DocumentationGenerator,
-    OutputFormat,
-)
-from sekoia_automation.scripts.files_generator import FilesGenerator
-from sekoia_automation.scripts.openapi import OpenApiToModule
-from sekoia_automation.scripts.sync_library import SyncLibrary
-from sekoia_automation.scripts.update_sdk_version import SDKUpdater
+    from sekoia_automation.scripts.action_runner import ModuleItemRunner
+    from sekoia_automation.scripts.documentation.generate import (
+        DocumentationGenerator,
+        OutputFormat,
+    )
+    from sekoia_automation.scripts.files_generator import FilesGenerator
+    from sekoia_automation.scripts.openapi import OpenApiToModule
+    from sekoia_automation.scripts.sync_library import SyncLibrary
+    from sekoia_automation.scripts.update_sdk_version import SDKUpdater
+except ImportError as exc:  # pragma: no cover - tested in a subprocess
+    raise SystemExit(
+        "The sekoia-automation CLI requires optional dependencies "
+        f"({exc.name} is missing).\n"
+        "Install them with: pip install 'sekoia-automation-sdk[cli]'"
+    ) from exc
 
 app = typer.Typer(
     help="Sekoia.io's automation helper to generate playbook modules",
@@ -50,6 +57,11 @@ def generate_files(
     FilesGenerator(module).execute()
 
 
+class ModuleType(StrEnum):
+    python = "python"
+    hwl = "hwl"
+
+
 @app.command(name="new-module")
 def new_module(
     output_dir: Path = typer.Argument(
@@ -57,6 +69,9 @@ def new_module(
     ),
     module_name: str = typer.Option(..., help="Name of the module", prompt=True),
     description: str = typer.Option("", help="Description of the module", prompt=True),
+    module_type: ModuleType = typer.Option(
+        ModuleType.python, "--type", help="Kind of module to generate"
+    ),
     overwrite_if_exists: bool = typer.Option(
         False, help="Overwrite the output directory if it exists"
     ),
@@ -73,7 +88,8 @@ def new_module(
 
 
 
-    It will generate all the required files to have a working module:
+    For a `python` module (default) it generates all the required files to have
+    a working module:
 
         * The manifest
 
@@ -86,9 +102,21 @@ def new_module(
         * A tests directory with some mocks
 
         * A base package for the module
+
+
+
+    For a `hwl` module it only generates the manifest, a changelog and a logo.
     """
+    module_dir = module_name.replace(" ", "")
+    # The directory name must not escape output_dir
+    if module_dir in ("", ".", "..") or Path(module_dir).name != module_dir:
+        raise typer.BadParameter(
+            "must not be empty or contain path separators", param_hint="module-name"
+        )
+
     current_dir = Path(os.path.dirname(__file__)).resolve()
-    template = current_dir / "scripts" / "new_module" / "template"
+    template_dir = "template" if module_type == ModuleType.python else "template_hwl"
+    template = current_dir / "scripts" / "new_module" / template_dir
     cookiecutter(
         template.as_posix(),
         overwrite_if_exists=overwrite_if_exists,
@@ -97,7 +125,7 @@ def new_module(
         extra_context={
             "module_name": module_name,
             "module_description": description,
-            "module_dir": module_name.replace(" ", ""),
+            "module_dir": module_dir,
         },
         accept_hooks=not skip_hooks,
     )

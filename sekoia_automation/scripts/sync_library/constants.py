@@ -16,6 +16,9 @@ HWL_DOCUMENT_KINDS = {
 }
 # The file names, without suffix, that Symphony accepts for HWL actions
 HWL_ACTION_FILE_PATTERN = r"^[a-z][a-z0-9_]{0,63}$"
+# Seconds to connect to Symphony, and to wait for its answer, when synchronizing
+# HWL documents, which Symphony validates before answering
+HWL_DOCUMENTS_TIMEOUT = (10, 120)
 # The error code of Symphony when no HWL runtime can validate the documents
 HWL_RUNTIME_UNAVAILABLE_CODE = "SYM290"
 # The error code of Symphony for a missing module, unlike a missing endpoint

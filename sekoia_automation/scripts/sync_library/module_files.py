@@ -155,7 +155,9 @@ def list_hwl_files(module_path: Path) -> dict[str, list[Path]]:
     """List the HWL files of a module, by directory of `hwl`
 
     Every file of `hwl` must be a YAML file of one of its known directories:
-    `actions` and the directories of the HWL documents. Hidden files are ignored.
+    `actions` and the directories of the HWL documents. Hidden files (editor and
+    system files) are ignored, as Symphony does; hidden directories are not.
+    Symbolic links are refused, so that no file outside the module is read.
 
     Args:
         module_path (Path): Path of the module
@@ -164,17 +166,24 @@ def list_hwl_files(module_path: Path) -> dict[str, list[Path]]:
         dict[str, list[Path]]: The sorted files of each directory that has some
 
     Raises:
-        typer.Exit: If a file of `hwl` is elsewhere, or is not a YAML file
+        typer.Exit: If `hwl` is not a directory, if a file of `hwl` is elsewhere,
+            is not a YAML file or is a symbolic link
     """
     root = module_path / constants.HWL_DIRECTORY
-    if not root.is_dir():
+    if not root.exists() and not root.is_symlink():
         return {}
+    if root.is_symlink() or not root.is_dir():
+        _exit_invalid_hwl(f"{constants.HWL_DIRECTORY} must be a directory")
 
     directories = [constants.HWL_ACTIONS_DIRECTORY, *constants.HWL_DOCUMENT_KINDS]
     files: dict[str, list[Path]] = {}
     for path in sorted(root.rglob("*")):
         relative = path.relative_to(root)
-        if path.is_dir() or any(part.startswith(".") for part in relative.parts):
+        if path.is_symlink():
+            _exit_invalid_hwl(
+                f"{constants.HWL_DIRECTORY}/{relative.as_posix()} is a symbolic link"
+            )
+        if path.is_dir() or path.name.startswith("."):
             continue
         directory = relative.parts[0] if len(relative.parts) == 2 else None
         if directory not in directories or path.suffix not in constants.HWL_SUFFIXES:

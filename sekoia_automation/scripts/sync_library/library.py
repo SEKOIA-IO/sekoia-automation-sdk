@@ -207,11 +207,24 @@ class SyncLibrary:
             module_uuid (str): UUID of the module
             documents (list): The path, kind and YAML text of each document
         """
-        response = requests.put(
-            urljoin(self.playbook_url, "modules", module_uuid, "hwl"),
-            json={"documents": documents},
-            headers=self.headers,
-        )
+        try:
+            response = requests.put(
+                urljoin(self.playbook_url, "modules", module_uuid, "hwl"),
+                json={"documents": documents},
+                headers=self.headers,
+                timeout=constants.HWL_DOCUMENTS_TIMEOUT,
+            )
+        except requests.RequestException as exception:
+            print(f"\t{module_name}/hwl")
+            self.pprint(
+                created=[],
+                updated=[],
+                up_to_date=[],
+                errors=[f"{{Cannot synchronize the HWL documents: {exception}}}"],
+                nb_tabs=2,
+            )
+            print()
+            return
         if response.ok:
             if documents:
                 paths = ", ".join(document["path"] for document in documents)
@@ -243,8 +256,7 @@ class SyncLibrary:
             message = error.get("message") or response.text
             details = [message] + [
                 self._format_diagnostic(diagnostic)
-                for diagnostic in error.get("context", {}).get("diagnostics", [])
-                if isinstance(diagnostic, dict)
+                for diagnostic in self._diagnostics_of(error)
             ]
             self.pprint(
                 created=[],
@@ -263,6 +275,17 @@ class SyncLibrary:
         except ValueError:
             return {}
         return error if isinstance(error, dict) else {}
+
+    @staticmethod
+    def _diagnostics_of(error: dict) -> list[dict]:
+        """The diagnostics of invalid HWL documents an error carries, if any"""
+        context = error.get("context")
+        diagnostics = context.get("diagnostics") if isinstance(context, dict) else None
+        if not isinstance(diagnostics, list):
+            return []
+        return [
+            diagnostic for diagnostic in diagnostics if isinstance(diagnostic, dict)
+        ]
 
     @staticmethod
     def _format_diagnostic(diagnostic: dict) -> str:

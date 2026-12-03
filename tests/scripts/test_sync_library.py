@@ -6,6 +6,7 @@ from tempfile import mkdtemp
 from unittest.mock import patch
 
 import pytest
+import requests
 import requests_mock
 import typer
 import yaml
@@ -881,3 +882,81 @@ def test_registry_check_hwl_documents_only_module(tmp_path, module, requests_moc
         lib.load_module(module_path)
 
     check.assert_not_called()
+
+
+def test_hwl_symbolic_links_refused(tmp_path):
+    outside = tmp_path / "outside.yml"
+    outside.write_text("secret: value")
+    module_path = tmp_path / "module"
+    write_hwl_file(module_path, "tables/agents.yml", "kind: table")
+    (module_path / "hwl" / "tables" / "leak.yml").symlink_to(outside)
+
+    with pytest.raises(typer.Exit):
+        module_files.load_hwl_documents(module_path)
+
+
+def test_hwl_symbolic_link_directory_refused(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "agents.yml").write_text("kind: table")
+    module_path = tmp_path / "module"
+    (module_path / "hwl").mkdir(parents=True)
+    (module_path / "hwl" / "tables").symlink_to(outside)
+
+    with pytest.raises(typer.Exit):
+        module_files.load_hwl_documents(module_path)
+
+    (module_path / "hwl" / "tables").unlink()
+    (module_path / "hwl").rmdir()
+    (module_path / "hwl").symlink_to(outside)
+    with pytest.raises(typer.Exit):
+        module_files.load_hwl_documents(module_path)
+
+
+def test_hwl_not_a_directory(tmp_path):
+    """A file named hwl must not be taken as a module without documents"""
+    (tmp_path / "hwl").write_text("")
+
+    with pytest.raises(typer.Exit):
+        module_files.load_hwl_documents(tmp_path)
+
+
+def test_hwl_hidden_directory_refused(tmp_path):
+    write_hwl_file(tmp_path, ".tables/agents.yml", "kind: table")
+
+    with pytest.raises(typer.Exit):
+        module_files.load_hwl_documents(tmp_path)
+
+
+def test_sync_hwl_documents_transport_error(module, requests_mock, capsys):
+    requests_mock.put(
+        f"{SYMPOHNY_URL}/modules/{module['uuid']}/hwl",
+        exc=requests.exceptions.ConnectTimeout,
+    )
+
+    SyncLibrary(SYMPOHNY_URL, API_KEY, Path(".")).sync_hwl_documents(
+        module["name"], module["uuid"], []
+    )
+
+    assert "Cannot synchronize the HWL documents" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        {"message": "Invalid", "context": None},
+        {"message": "Invalid", "context": {"diagnostics": None}},
+        {"message": "Invalid", "context": ["unexpected"]},
+        ["unexpected"],
+    ],
+)
+def test_sync_hwl_documents_unexpected_error(module, requests_mock, capsys, error):
+    requests_mock.put(
+        f"{SYMPOHNY_URL}/modules/{module['uuid']}/hwl", status_code=400, json=error
+    )
+
+    SyncLibrary(SYMPOHNY_URL, API_KEY, Path(".")).sync_hwl_documents(
+        module["name"], module["uuid"], []
+    )
+
+    assert "400" in capsys.readouterr().out

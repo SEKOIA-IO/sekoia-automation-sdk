@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and underscores. Their Docker parameters are their path in the module (e.g.
   `hwl/actions/get_track.yml`). `sync-library` fails on a module that still has
   HWL actions at its root, or on any other file or symbolic link in `hwl`.
+- Add Gitbook support in the documentation generator for automation modules
 
 ### Fixed
 

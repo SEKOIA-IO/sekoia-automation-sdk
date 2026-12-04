@@ -136,3 +136,6 @@ dmypy.json
 .devcontainer/*
 
 *~
+
+# Local temporary directories
+.tmp/

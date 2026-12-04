@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## 1.29.1 - 2026-12-03
+
 ### Changed
 
 - Add Gitbook support in the documentation generator for automation modules

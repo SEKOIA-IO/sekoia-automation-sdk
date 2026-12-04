@@ -5,16 +5,19 @@ import os
 import time
 from abc import abstractmethod
 from functools import cached_property
+from typing import cast
 
 import sentry_sdk
 from pydantic import BaseModel
 from tenacity import Retrying, stop_after_delay, wait_exponential
+from typing_extensions import TypeVar
 
 from sekoia_automation.configuration.exception import MissingConfigurationError
 from sekoia_automation.exceptions import TriggerConfigurationError
+from sekoia_automation.module import ModuleT
 from sekoia_automation.storage import PersistentJSON
 from sekoia_automation.trigger import Trigger
-from sekoia_automation.utils import get_annotation_for, get_as_model
+from sekoia_automation.utils import get_as_model
 
 from .models.connector import DefaultAssetConnectorConfiguration
 from .utils import (
@@ -27,8 +30,14 @@ from .utils import (
     get_env_float,
 )
 
+AssetConnectorConfigurationT = TypeVar(
+    "AssetConnectorConfigurationT",
+    bound=DefaultAssetConnectorConfiguration,
+    default=DefaultAssetConnectorConfiguration,
+)
 
-class AssetConnectorBase(Trigger):
+
+class AssetConnectorBase(Trigger[AssetConnectorConfigurationT, ModuleT]):
     """
     Base class providing shared configuration, HTTP helpers, and
     schema-fingerprint logic for both AssetConnector and AsyncAssetConnector.
@@ -38,8 +47,6 @@ class AssetConnectorBase(Trigger):
     CONNECTOR_CONFIGURATION_FILE_NAME = "connector_configuration"
     PRODUCTION_BASE_URL = "https://api.sekoia.io"
     OCSF_SCHEMA_VERSION = 1
-
-    configuration: DefaultAssetConnectorConfiguration  # type: ignore[override]
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -61,12 +68,12 @@ class AssetConnectorBase(Trigger):
         """
         return self.__class__.__name__
 
-    @property  # type: ignore[override, no-redef]
-    def configuration(self) -> DefaultAssetConnectorConfiguration:
+    @property
+    def configuration(self) -> AssetConnectorConfigurationT:
         """
         Get the module configuration.
         Returns:
-            DefaultAssetConnectorConfiguration: Connector configuration
+            AssetConnectorConfigurationT: Connector configuration
         """
         if self._configuration is None:
             try:
@@ -74,10 +81,10 @@ class AssetConnectorBase(Trigger):
                     self.CONNECTOR_CONFIGURATION_FILE_NAME, "json"
                 )
             except MissingConfigurationError:
-                return super().configuration  # type: ignore[return-value]
-        return self._configuration  # type: ignore[return-value]
+                return super().configuration
+        return cast(AssetConnectorConfigurationT, self._configuration)
 
-    @configuration.setter  # type: ignore[override]
+    @configuration.setter
     def configuration(self, configuration: dict) -> None:
         """
         Set the module configuration.
@@ -86,8 +93,9 @@ class AssetConnectorBase(Trigger):
             configuration: dict
         """
         try:
-            self._configuration = get_as_model(
-                get_annotation_for(self.__class__, "configuration"), configuration
+            self._configuration = cast(
+                AssetConnectorConfigurationT,
+                get_as_model(self.get_configuration_model(), configuration),
             )
         except Exception as e:
             raise TriggerConfigurationError(str(e)) from e

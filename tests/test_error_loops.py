@@ -1,0 +1,242 @@
+"""Connectors retrying a permanent error in a loop: log grouping, pauses, stop."""
+
+import datetime
+from datetime import UTC, timedelta
+from unittest.mock import patch
+
+import pytest
+
+from sekoia_automation.asset_connector.mixin import AssetConnectorBase
+from sekoia_automation.connector import Connector
+from sekoia_automation.trigger import Trigger, normalize_log_message
+
+
+class DummyTrigger(Trigger):
+    def run(self):  # pragma: no cover
+        pass
+
+
+class LoopingConnector(Connector):
+    """A connector whose module catches its own errors, as most modules do."""
+
+    def run(self):  # pragma: no cover
+        pass
+
+
+def _now() -> datetime.datetime:
+    return datetime.datetime.now(UTC).replace(tzinfo=None)
+
+
+def _raise(exception: Exception) -> Exception:
+    try:
+        raise exception
+    except Exception as e:
+        return e
+
+
+@pytest.fixture
+def connector(mocked_trigger_logs):
+    with patch("sentry_sdk.set_tag"):
+        connector = LoopingConnector()
+        connector.LOGS_MAX_BATCH_SIZE = 0
+        # Errors are logged back to back in these tests
+        connector.ERROR_COUNT_MIN_INTERVAL = 0
+        yield connector
+        connector.stop()
+
+
+def test_normalize_log_message():
+    assert (
+        normalize_log_message(
+            "Skipping user fc62d806-779f-4d1c-94a3-f93152ac6311: Error 403"
+        )
+        == "Skipping user <uuid>: Error <n>"
+    )
+    assert (
+        normalize_log_message("Client id f789115340f149fe8d393628c2337977 not found")
+        == "Client id <hex> not found"
+    )
+    assert (
+        normalize_log_message("Chunk 3 error (422) on attempt 2")
+        == "Chunk <n> error (<n>) on attempt <n>"
+    )
+
+
+def test_errors_differing_by_identifiers_are_rate_limited(mocked_trigger_logs):
+    trigger = DummyTrigger()
+    trigger.LOGS_MAX_BATCH_SIZE = 0
+
+    trigger.log("Skipping user fc62d806-779f-4d1c-94a3-f93152ac6311: 403", "error")
+    trigger.log("Skipping user 53d00e4a-1d4e-4d6e-b677-151b8d040691: 403", "error")
+    trigger.log("Skipping user 7c6df950-d0c5-4f84-961f-30f21efff731: 403", "error")
+
+    assert mocked_trigger_logs.call_count == 1
+
+    # Once the period is over, the next one tells how many were left out
+    trigger._rate_limited_logs.clear()
+    trigger.log("Skipping user 8eb0f792-e391-49e7-8af5-8dffb39e7d8f: 403", "error")
+    message = mocked_trigger_logs.last_request.json()["logs"][0]["message"]
+    assert message.endswith("(2 similar messages suppressed)")
+
+
+def test_info_messages_are_not_grouped(mocked_trigger_logs):
+    trigger = DummyTrigger()
+    trigger.LOGS_MAX_BATCH_SIZE = 0
+
+    trigger.log("Successfully posted 100 assets", "info")
+    trigger.log("Successfully posted 76 assets", "info")
+
+    assert mocked_trigger_logs.call_count == 2
+
+
+def test_repeated_exception_logged_once_with_traceback(mocked_trigger_logs):
+    trigger = DummyTrigger()
+    trigger.LOGS_MAX_BATCH_SIZE = 0
+
+    with (
+        patch("sentry_sdk.capture_exception") as capture,
+        patch.object(trigger._logger, "exception") as with_traceback,
+        patch.object(trigger._logger, "error") as one_line,
+    ):
+        for request_id in ("a1b2c3d4e5f6a7b8c9d0", "0f9e8d7c6b5a4f3e2d1c"):
+            trigger.log_exception(_raise(ValueError(f"Invalid token {request_id}")))
+
+    assert capture.call_count == 1
+    assert with_traceback.call_count == 1
+    assert one_line.call_count == 1
+    assert "traceback already logged" in one_line.call_args[0][0]
+
+
+def test_triggers_are_not_paused_by_default(mocked_trigger_logs):
+    trigger = DummyTrigger()
+    with patch.object(trigger._stop_event, "wait") as wait:
+        for _ in range(30):
+            trigger.log_exception(_raise(ValueError("boom")))
+
+    wait.assert_not_called()
+
+
+def test_connector_failing_in_a_loop_is_paused(connector):
+    with patch.object(connector._stop_event, "wait") as wait:
+        for _ in range(connector.ERROR_THROTTLE_THRESHOLD):
+            connector.log_exception(_raise(ValueError("Client id not found")))
+        wait.assert_not_called()
+
+        for _ in range(12):
+            connector.log_exception(_raise(ValueError("Client id not found")))
+
+    waits = [call.args[0] for call in wait.call_args_list]
+    assert len(waits) == 12
+    # Doubling, with jitter, up to the maximum
+    assert 0.8 <= waits[0] <= 1
+    assert 1.6 <= waits[1] <= 2
+    assert waits[-1] <= connector.ERROR_THROTTLE_MAX_WAIT
+    assert waits[-1] >= 0.8 * connector.ERROR_THROTTLE_MAX_WAIT
+
+
+def test_events_reset_the_error_streak(connector, mocked_trigger_logs):
+    mocked_trigger_logs.post(
+        "https://intake.sekoia.io/batch", json={"event_ids": ["1"]}
+    )
+    with patch.object(
+        Connector,
+        "intake_url",
+        new_callable=lambda: property(lambda _: "https://intake.sekoia.io"),
+    ):
+        connector.configuration = {"intake_key": "key"}
+        with patch.object(connector._stop_event, "wait") as wait:
+            for _ in range(connector.ERROR_THROTTLE_THRESHOLD):
+                connector.log_exception(_raise(ValueError("boom")))
+            connector.push_events_to_intakes(["event"])
+            connector.log_exception(_raise(ValueError("boom")))
+
+    assert connector._error_count == 1
+    wait.assert_not_called()
+
+
+def test_burst_of_errors_within_a_cycle_is_not_a_loop(mocked_trigger_logs):
+    with patch("sentry_sdk.set_tag"):
+        connector = LoopingConnector()
+    with patch.object(connector._stop_event, "wait") as wait:
+        # 99 users skipped in a few seconds, as in one asset fetch cycle
+        for _ in range(99):
+            connector.log_exception(_raise(ValueError("Error fetching user MFA")))
+
+    assert connector._error_count == 1
+    wait.assert_not_called()
+    connector.stop()
+
+
+def test_errors_far_apart_are_not_a_streak(connector):
+    with patch.object(connector._stop_event, "wait") as wait:
+        for _ in range(connector.ERROR_THROTTLE_THRESHOLD * 2):
+            connector._last_error_time = _now() - timedelta(hours=1)
+            connector.log_exception(_raise(ValueError("Service unavailable")))
+
+    assert connector._error_count == 1
+    wait.assert_not_called()
+
+
+def test_internal_errors_do_not_count(connector):
+    for _ in range(connector.ERROR_THROTTLE_THRESHOLD * 2):
+        connector.log_exception(_raise(ValueError("intake down")), throttle=False)
+
+    assert connector._error_count == 0
+
+
+def test_connector_failing_for_long_sends_a_critical_log(connector):
+    connector._startup_time = _now() - timedelta(hours=2)
+    connector._last_events_time = _now() - timedelta(hours=2)
+
+    with patch.object(connector._stop_event, "wait"):
+        for _ in range(5):
+            connector.log_exception(_raise(ValueError("Client id not found")))
+
+    assert connector._critical_log_sent is True
+
+
+def test_connector_just_started_does_not_send_a_critical_log(connector):
+    with patch.object(connector._stop_event, "wait"):
+        for _ in range(20):
+            connector.log_exception(_raise(ValueError("Client id not found")))
+
+    assert connector._critical_log_sent is False
+
+
+def test_trigger_does_not_send_a_critical_log_for_logged_errors(mocked_trigger_logs):
+    trigger = DummyTrigger()
+    trigger._startup_time = _now() - timedelta(hours=2)
+    trigger._last_events_time = _now() - timedelta(hours=2)
+
+    for _ in range(20):
+        trigger.log_exception(_raise(ValueError("boom")))
+
+    assert trigger._critical_log_sent is False
+
+
+class _Assets(AssetConnectorBase):
+    def run(self):  # pragma: no cover
+        pass
+
+    def get_mapped_fields(self) -> dict[str, str]:  # pragma: no cover
+        return {}
+
+
+@pytest.mark.parametrize(
+    ("last_cycle", "expected"),
+    [
+        (None, 0.0),
+        ((0, 10.0), 0.0),  # nothing fetched: the cycle already waited
+        ((176, 20.0), 40.0),
+        ((176, 90.0), 0.0),  # the cycle lasted longer than the frequency
+    ],
+)
+def test_rest_of_frequency(last_cycle, expected):
+    with patch.object(
+        _Assets, "frequency", new_callable=lambda: property(lambda _: 60)
+    ):
+        connector = _Assets()
+        connector._last_cycle = last_cycle
+        assert connector._rest_of_frequency() == expected
+        # Only once per cycle
+        assert connector._rest_of_frequency() == 0.0

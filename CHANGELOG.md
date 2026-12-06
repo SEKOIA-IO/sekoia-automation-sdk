@@ -10,9 +10,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Add Gitbook support in the documentation generator for automation modules
+- Connectors and asset connectors failing in a loop are paused: once 10 errors
+  were logged in a row without any event sent, each further error logged with
+  `log_exception` waits for a delay doubling from 1 second up to 5 minutes. Most
+  modules catch their own errors and retried a permanent one (expired token,
+  missing permission) several times a second, for days.
+  Errors logged less than 5 seconds apart count once, so that a burst of
+  errors within one cycle is not taken for a loop.
+- Errors logged with `log_exception` now count towards the critical error that
+  stops connectors and asset connectors, as the exceptions raised out of `run`
+  already did, with the same grace period. Errors more than 15 minutes apart do
+  not count as a streak. Triggers are unchanged.
+- Warning and error logs differing only by identifiers, counters or dates are
+  grouped by the log rate limit, and the next log sent tells how many similar
+  ones were left out.
+- An exception logged again within 10 minutes is written on one line, without
+  its traceback nor a Sentry event.
+- Asset connectors wait for the rest of their frequency after a cycle that
+  fetched assets, instead of starting the next cycle right away and pushing the
+  same inventory again until the push rate limit stops them.
 
 ### Fixed
 
+- Async connectors reset their consecutive error count when they push events.
 - `sync-library` clears the feature flags of a connector whose JSON no longer
   declares `feature_flags`. The key was never sent, so the connector stayed
   hidden behind its old flag until the JSON carried `"feature_flags": []`.

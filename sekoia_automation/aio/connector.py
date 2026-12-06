@@ -112,7 +112,9 @@ class AsyncConnector(Connector, ABC):
                         )
                         exception = RuntimeError(error_message)
 
-                        self.log_exception(exception)
+                        # The intake is not the connector: its errors don't
+                        # count as the connector's own failures
+                        self.log_exception(exception, throttle=False)
 
                         raise exception
 
@@ -140,7 +142,8 @@ class AsyncConnector(Connector, ABC):
         Returns:
             list[str]:
         """
-        self._last_events_time = datetime.now(UTC).replace(tzinfo=None)
+        # Reset the consecutive error count
+        self.reset_error_count()
 
         result_ids = []
 

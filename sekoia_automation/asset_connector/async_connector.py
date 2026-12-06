@@ -130,6 +130,8 @@ class AsyncAssetConnector(AssetConnectorBase):
 
         # Update checkpoint on success
         await self.update_checkpoint()
+        # Assets reached Sekoia.io: the connector works
+        self.reset_error_count()
 
         self.log(
             message=f"Successfully posted {asset_count} assets "
@@ -426,6 +428,10 @@ class AsyncAssetConnector(AssetConnectorBase):
         processing_end = time.time()
         processing_time = processing_end - processing_start
 
+        # Kept for `run`, which waits the rest of the frequency when assets
+        # were fetched (see `_wait_after_cycle`)
+        self._last_cycle = (total_number_of_assets, processing_time)
+
         # Compute the remaining sleeping time.
         # If greater than 0 and no messages where fetched, pause the connector
         delta_sleep = self.frequency - processing_time
@@ -442,6 +448,9 @@ class AsyncAssetConnector(AssetConnectorBase):
             while self.running:
                 try:
                     await self.asset_fetch_cycle()
+                    if wait := self._rest_of_frequency():
+                        self.log(message=f"Next run in {wait:.0f} seconds")
+                        await asyncio.to_thread(self._stop_event.wait, wait)
                 except AssetConnectorRateLimitError as e:
                     self.log(
                         message=f"Rate limit hit, pausing connector "

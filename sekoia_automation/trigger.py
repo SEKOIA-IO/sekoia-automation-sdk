@@ -1,4 +1,6 @@
 import json
+import random
+import re
 import signal
 from abc import abstractmethod
 from collections.abc import Generator
@@ -13,7 +15,7 @@ from uuid import uuid4
 
 import botocore.exceptions
 import sentry_sdk
-from cachetools import TLRUCache
+from cachetools import LRUCache, TLRUCache, TTLCache
 from pydantic import BaseModel
 from requests import HTTPError
 from tenacity import retry, stop_after_attempt, wait_exponential
@@ -35,6 +37,26 @@ from sekoia_automation.utils import (
 )
 
 SCALABILITY_LABEL_NAMES = ("scalable_horizontally", "scalable_vertically")
+
+# Variable parts of a log message (identifiers, counters, dates) that would
+# otherwise make every occurrence of the same error look unique to the rate limit
+_VARIABLE_PARTS = (
+    (
+        re.compile(
+            r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+        ),
+        "<uuid>",
+    ),
+    (re.compile(r"\b[0-9a-fA-F]{16,}\b"), "<hex>"),
+    (re.compile(r"\d+"), "<n>"),
+)
+
+
+def normalize_log_message(message: str) -> str:
+    """Replace the variable parts of a message, to group its repetitions."""
+    for pattern, placeholder in _VARIABLE_PARTS:
+        message = pattern.sub(placeholder, message)
+    return message
 
 
 class Trigger(ModuleItem):
@@ -64,6 +86,33 @@ class Trigger(ModuleItem):
         "critical": 0,
     }
 
+    # Levels whose messages are grouped by their normalized form for the rate
+    # limit, so that an error repeated with a different identifier, counter or
+    # date each time is still sent once per period
+    LOGS_NORMALIZED_LEVELS: ClassVar[set[str]] = {"warning", "error"}
+
+    # Seconds during which an exception already logged with its traceback is
+    # logged again on one line, without its traceback nor a Sentry event
+    TRACEBACK_DEDUP_TTL = 600
+
+    # Number of errors logged in a row without any event sent, after which each
+    # further logged error pauses the caller, for a delay doubling up to
+    # ERROR_THROTTLE_MAX_WAIT seconds. 0 disables the pause.
+    ERROR_THROTTLE_THRESHOLD = 0
+    ERROR_THROTTLE_MAX_WAIT = 300
+
+    # Whether errors logged with `log_exception`, and not only the exceptions
+    # raised out of `run`, count towards the critical error that stops the item
+    CRITICAL_ON_LOGGED_ERRORS = False
+
+    # Two logged errors further apart than this many seconds do not belong to
+    # the same streak: a quiet source with an occasional error never escalates
+    ERROR_STREAK_MAX_GAP = 900
+    # Errors logged less than this many seconds after the last counted one do
+    # not lengthen the streak: a burst of errors within one cycle (one per
+    # skipped item, say) is not a loop
+    ERROR_COUNT_MIN_INTERVAL = 5
+
     # Time to wait for stop event to be received
     _STOP_EVENT_WAIT = 120
 
@@ -80,6 +129,10 @@ class Trigger(ModuleItem):
         self._stop_event = Event()
         self._critical_log_sent = False
         self._rate_limited_logs = TLRUCache(4096, self.log_ttl)
+        self._suppressed_logs: LRUCache = LRUCache(4096)
+        self._logged_tracebacks: TTLCache = TTLCache(1024, self.TRACEBACK_DEDUP_TTL)
+        self._last_error_time: datetime | None = None
+        self._last_counted_error_time: datetime | None = None
         self._logs: list[dict] = []
 
         self._logs_timer = RepeatedTimer(self.LOGS_MAX_DELTA, self._send_logs_to_api)
@@ -253,7 +306,7 @@ class Trigger(ModuleItem):
             self.run()
         # Configuration errors are considered to be critical
         except (TriggerConfigurationError, ModuleConfigurationError) as e:
-            self.log_exception(e)
+            self.log_exception(e, throttle=False)
             self.log("Configuration error", "critical")
         except (
             botocore.exceptions.ConnectionError,
@@ -261,7 +314,7 @@ class Trigger(ModuleItem):
         ) as ex:
             # Error while communicating with the S3 storage
             # Don't increment the error count because this is an internal issue
-            self.log_exception(ex)
+            self.log_exception(ex, throttle=False)
         except botocore.exceptions.ClientError as ex:
             self._handle_s3_exception(ex)
         except SendEventError as ex:
@@ -369,8 +422,7 @@ class Trigger(ModuleItem):
             remove_directory: bool
         """
         # Reset the consecutive error count
-        self._error_count = 0
-        self._last_events_time = datetime.now(UTC).replace(tzinfo=None)
+        self.reset_error_count()
 
         # Add request_id to the data to be able to track the request
         data = {"name": event_name, "event": event, "request_id": str(uuid4())}
@@ -406,11 +458,100 @@ class Trigger(ModuleItem):
             remove_directory,
         )
 
+    def reset_error_count(self) -> None:
+        """Mark the item as working: events were sent, its errors start over."""
+        self._error_count = 0
+        self._last_error_time = None
+        self._last_counted_error_time = None
+        self._last_events_time = datetime.now(UTC).replace(tzinfo=None)
+
     def log_exception(self, exception: Exception, **kwargs):
-        super().log_exception(exception, **kwargs)
-        # Send error to the API
+        """
+        Log an exception: to the standard output with its traceback, to Sentry and
+        to the API.
+
+        The same exception logged again within TRACEBACK_DEDUP_TTL seconds is
+        written on one line, without traceback nor Sentry event.
+
+        Unless called with `throttle=False` (internal issues, such as the intake
+        or the storage being unavailable), the error counts as one more error in
+        a row: see `_count_error`.
+        """
+        throttle = kwargs.pop("throttle", True)
         message = kwargs.get("message", "An exception occurred")
+
+        signature = normalize_log_message(f"{type(exception).__name__}: {exception}")
+        if signature in self._logged_tracebacks:
+            self._logger.error(
+                f"{message}: {type(exception).__name__}: {exception} "
+                "(traceback already logged)"
+            )
+        else:
+            self._logged_tracebacks[signature] = True
+            super().log_exception(exception, **kwargs)
+
+        # Send error to the API
         self.log(f"{message}\n{exception}", level="error", propagate=False)
+
+        if throttle:
+            self._count_error()
+
+    def _count_error(self) -> None:
+        """
+        Count one more error in a row, without any event sent in between.
+
+        With CRITICAL_ON_LOGGED_ERRORS, a long streak of errors sends the critical
+        log that stops the item (see `_is_error_critical`). With
+        ERROR_THROTTLE_THRESHOLD, the caller is paused for a growing delay once
+        the streak is long enough, so that a module retrying a permanent error in
+        a loop does not hammer the remote API and the logs.
+        """
+        now = datetime.now(UTC).replace(tzinfo=None)
+        if (
+            self._last_error_time is not None
+            and (now - self._last_error_time).total_seconds()
+            > self.ERROR_STREAK_MAX_GAP
+        ):
+            # Errors this far apart are not a loop
+            self._error_count = 0
+            self._last_counted_error_time = None
+        self._last_error_time = now
+
+        if (
+            self._last_counted_error_time is None
+            or (now - self._last_counted_error_time).total_seconds()
+            >= self.ERROR_COUNT_MIN_INTERVAL
+        ):
+            self._last_counted_error_time = now
+            self._error_count += 1
+
+        if self.CRITICAL_ON_LOGGED_ERRORS and self._is_error_critical():
+            self.log(
+                f"{self._error_count} successive uncatched errors", level="critical"
+            )
+
+        self._throttle_errors()
+
+    def _throttle_errors(self) -> None:
+        if self.ERROR_THROTTLE_THRESHOLD <= 0:
+            return
+        excess = self._error_count - self.ERROR_THROTTLE_THRESHOLD
+        if excess <= 0:
+            return
+
+        wait = float(min(2 ** min(excess - 1, 16), self.ERROR_THROTTLE_MAX_WAIT))
+        if self._critical_log_sent:
+            # The item is about to be stopped: keep quiet until then
+            wait = float(self.ERROR_THROTTLE_MAX_WAIT)
+        # Jitter, so that connectors failing together do not retry together
+        wait *= random.uniform(0.8, 1.0)
+
+        self.log(
+            f"{self._error_count} errors in a row without any event sent. "
+            f"Pausing {wait:.0f} seconds before the next attempt",
+            level="warning",
+        )
+        self._stop_event.wait(wait)
 
     def log_ttl(self, _key: str, _, now):
         ttu = self.LOGS_RATE_LIMIT.get(_key.split(":")[0], 0)
@@ -425,10 +566,13 @@ class Trigger(ModuleItem):
             super().log(message, level, *args, **kwargs)
 
         # Check rate limit
-        key = f"{level.lower()}:{message}"
+        key = self._log_rate_key(level, message)
         if self._rate_limited_logs.get(key):
+            self._suppressed_logs[key] = self._suppressed_logs.get(key, 0) + 1
             return
         self._rate_limited_logs[key] = True
+        if suppressed := self._suppressed_logs.pop(key, 0):
+            message = f"{message}\n({suppressed} similar messages suppressed)"
 
         self._logs.append(
             {
@@ -445,6 +589,12 @@ class Trigger(ModuleItem):
 
         if level == "critical":
             self._critical_log_sent = True
+
+    def _log_rate_key(self, level: str, message: str) -> str:
+        level = level.lower()
+        if level in self.LOGS_NORMALIZED_LEVELS:
+            message = normalize_log_message(message)
+        return f"{level}:{message}"
 
     @retry(
         reraise=True,
@@ -561,8 +711,9 @@ class Trigger(ModuleItem):
         }
 
     def _handle_trigger_exception(self, e: Exception):
-        self.log_exception(e)
-        # Increase the consecutive error count
+        self.log_exception(e, throttle=False)
+        # Count the error: an exception raised out of `run` always counts towards
+        # the critical error, whatever CRITICAL_ON_LOGGED_ERRORS says
         self._error_count += 1
 
         # If there was more than 5 errors without any event being sent,
@@ -571,6 +722,8 @@ class Trigger(ModuleItem):
             self.log(
                 f"{self._error_count} successive uncatched errors", level="critical"
             )
+
+        self._throttle_errors()
 
     def _is_error_critical(self) -> bool:
         """
@@ -626,12 +779,12 @@ class Trigger(ModuleItem):
             return self._handle_trigger_exception(ex)
 
         # We don't increment the error count because this is an internal issue
-        self.log_exception(ex)
+        self.log_exception(ex, throttle=False)
 
     def _handle_send_event_exception(self, ex: SendEventError):
         if ex.status_code >= 500:
             # We don't increment the error count because this is an internal issue
-            self.log_exception(ex)
+            self.log_exception(ex, throttle=False)
             return
         return self._handle_trigger_exception(ex)
 

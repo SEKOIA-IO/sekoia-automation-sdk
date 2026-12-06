@@ -502,17 +502,25 @@ class Trigger(ModuleItem):
                 # Only on a full report: the window starts with the last one
                 self._logged_tracebacks[signature] = True
         if already_logged:
-            self._logger.error(
-                f"{message}: {type(exception).__name__}: {exception} "
-                "(traceback already logged)"
-            )
+            # Sentry's logging integration turns error logs into events: drop
+            # the one this line would create, the exception was reported
+            with sentry_sdk.new_scope() as scope:
+                scope.add_event_processor(lambda _event, _hint: None)
+                self._logger.error(
+                    f"{message}: {type(exception).__name__}: {exception} "
+                    "(traceback already logged)"
+                )
         else:
             super().log_exception(exception, **kwargs)
 
         # Send error to the API
         self.log(f"{message}\n{exception}", level="error", propagate=False)
 
-        if throttle:
+        # Only where logged errors matter: triggers keep counting nothing but
+        # the exceptions raised out of `run`
+        if throttle and (
+            self.CRITICAL_ON_LOGGED_ERRORS or self.ERROR_THROTTLE_THRESHOLD > 0
+        ):
             self._count_error()
 
     @staticmethod

@@ -458,6 +458,8 @@ def test_post_assets_to_api_timeout(test_asset_connector, asset_list):
 
     assert response is None
     test_asset_connector.log_exception.assert_called_once()
+    # A platform timeout is not the connector's own failure
+    assert test_asset_connector.log_exception.call_args.kwargs["throttle"] is False
 
 
 def test_post_assets_to_api_failure_logs_raw_text_body(

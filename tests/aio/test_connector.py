@@ -3,7 +3,7 @@
 from collections.abc import AsyncGenerator
 from datetime import datetime
 from posixpath import join as urljoin
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from aiolimiter import AsyncLimiter
@@ -468,3 +468,25 @@ async def test_async_push_events_5xx_raises_exception(
     assert "Chunk 0 error (503) on attempt 1: Service unavailable" in str(
         exc_info.value
     )
+
+
+@pytest.mark.asyncio
+async def test_push_data_to_intakes_resets_the_errors_once_events_were_accepted(
+    async_connector,
+):
+    async_connector._error_count = 7
+
+    # Nothing to send: no progress
+    await async_connector.push_data_to_intakes([])
+    assert async_connector._error_count == 7
+
+    # The intake accepted no event: no progress either
+    with patch.object(async_connector, "_async_send_chunk", AsyncMock(return_value=[])):
+        await async_connector.push_data_to_intakes(["event"])
+    assert async_connector._error_count == 7
+
+    with patch.object(
+        async_connector, "_async_send_chunk", AsyncMock(return_value=["001"])
+    ):
+        await async_connector.push_data_to_intakes(["event"])
+    assert async_connector._error_count == 0

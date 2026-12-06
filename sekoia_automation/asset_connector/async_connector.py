@@ -97,12 +97,16 @@ class AsyncAssetConnector(AssetConnectorBase):
                                         e,
                                         message="Failed to parse JSON response from "
                                         "Sekoia.io asset connector API",
+                                        # Sekoia.io platform error
+                                        throttle=False,
                                     )
                                     return None
         except TimeoutError as ex:
             self.log_exception(
                 ex,
                 message="Timeout while pushing assets to Sekoia.io asset connector API",
+                # A Sekoia.io platform error, not the connector's own
+                throttle=False,
             )
             return None
 
@@ -191,6 +195,8 @@ class AsyncAssetConnector(AssetConnectorBase):
                     ex,
                     message=f"Unable to get the status of the asset push task "
                     f"{task_id}",
+                    # A Sekoia.io platform error, not the connector's own
+                    throttle=False,
                 )
                 self._disable_task_wait()
                 return
@@ -213,6 +219,8 @@ class AsyncAssetConnector(AssetConnectorBase):
                     ex,
                     message=f"Failed to parse the status of the asset push task "
                     f"{task_id}",
+                    # A Sekoia.io platform error, not the connector's own
+                    throttle=False,
                 )
                 self._disable_task_wait()
                 return

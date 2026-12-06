@@ -142,8 +142,7 @@ class AsyncConnector(Connector, ABC):
         Returns:
             list[str]:
         """
-        # Reset the consecutive error count
-        self.reset_error_count()
+        self._last_events_time = datetime.now(UTC).replace(tzinfo=None)
 
         result_ids = []
 
@@ -156,6 +155,11 @@ class AsyncConnector(Connector, ABC):
             ]
             async for ids in limit_concurrency(forwarders, self.max_concurrency_tasks):
                 result_ids.extend(ids)
+
+        # Reset the consecutive error count once events were accepted only:
+        # nothing to send, or an intake refusing them, is no sign of progress
+        if result_ids:
+            self.reset_error_count()
 
         return result_ids
 

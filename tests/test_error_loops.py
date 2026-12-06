@@ -2,12 +2,16 @@
 
 import asyncio
 import datetime
+import logging
 import time
 from datetime import UTC, timedelta
 from unittest.mock import patch
 
 import pytest
+import sentry_sdk
+import sentry_sdk.transport
 from cachetools import TTLCache
+from sentry_sdk.integrations.logging import LoggingIntegration
 
 from sekoia_automation.asset_connector.mixin import AssetConnectorBase
 from sekoia_automation.connector import Connector
@@ -247,7 +251,9 @@ def test_trigger_does_not_send_a_critical_log_for_logged_errors(mocked_trigger_l
     for _ in range(20):
         trigger.log_exception(_raise(ValueError("boom")))
 
-    assert trigger._error_count == 20
+    # Ordinary triggers don't count logged errors at all: an exception raised
+    # out of `run` later on starts from zero, as before
+    assert trigger._error_count == 0
     assert trigger._critical_log_sent is False
 
 
@@ -365,3 +371,38 @@ def test_events_cancel_a_scheduled_pause(connector):
     connector._pause_until = time.monotonic() + 300
     connector.reset_error_count()
     assert connector._pause_until is None
+
+
+def test_repeated_exception_sends_one_sentry_event(mocked_trigger_logs):
+    """Including through Sentry's logging integration, which reports error logs."""
+    events: list = []
+
+    class Transport(sentry_sdk.transport.Transport):
+        def capture_envelope(self, envelope):
+            for item in envelope.items:
+                if item.type != "event":
+                    continue
+                # Other tests may leave threads reporting errors meanwhile: keep
+                # the events about this exception, not their breadcrumbs
+                event = item.payload.json
+                values = event.get("exception", {}).get("values", [])
+                logentry = (event.get("logentry") or {}).get("message", "")
+                if "Invalid token" in f"{values} {logentry} {event.get('message')}":
+                    events.append(item)
+
+    # Error logs become events by default with sentry-sdk 2.x (event_level=ERROR)
+    sentry_sdk.init(
+        dsn="https://key@sentry.invalid/1",
+        transport=Transport,
+        integrations=[LoggingIntegration(event_level=logging.ERROR)],
+    )
+    try:
+        trigger = DummyTrigger()
+        exception = _raise(ValueError("Invalid token"))
+        for _ in range(3):
+            trigger.log_exception(exception)
+        sentry_sdk.flush()
+    finally:
+        sentry_sdk.init()
+
+    assert len(events) == 1

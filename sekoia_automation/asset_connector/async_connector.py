@@ -448,6 +448,8 @@ class AsyncAssetConnector(AssetConnectorBase):
             while self.running:
                 try:
                     await self.asset_fetch_cycle()
+                    # Errors caught within the cycle may have decided a pause
+                    await self.async_wait_after_errors()
                     if wait := self._rest_of_frequency():
                         self.log(message=f"Next run in {wait:.0f} seconds")
                         await self.async_wait(wait)

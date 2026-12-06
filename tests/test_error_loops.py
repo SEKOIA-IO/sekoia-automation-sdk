@@ -7,6 +7,7 @@ from datetime import UTC, timedelta
 from unittest.mock import patch
 
 import pytest
+from cachetools import TTLCache
 
 from sekoia_automation.asset_connector.mixin import AssetConnectorBase
 from sekoia_automation.connector import Connector
@@ -321,3 +322,46 @@ def test_rest_of_frequency(last_cycle, expected):
         assert connector._rest_of_frequency() == expected
         # Only once per cycle
         assert connector._rest_of_frequency() == 0.0
+
+
+def test_traceback_window_starts_with_the_last_full_report(mocked_trigger_logs):
+    trigger = DummyTrigger()
+    clock = [0.0]
+    trigger._logged_tracebacks = TTLCache(
+        1024, trigger.TRACEBACK_DEDUP_TTL, timer=lambda: clock[0]
+    )
+    exception = _raise(ValueError("Invalid token"))
+    with (
+        patch("sentry_sdk.capture_exception") as capture,
+        patch.object(trigger._logger, "exception"),
+        patch.object(trigger._logger, "error"),
+    ):
+        for clock[0] in (0, 300, 590, 601):
+            trigger.log_exception(exception)
+
+    # Repeats every few minutes don't push the window back: a new full report
+    # comes 10 minutes after the previous one
+    assert capture.call_count == 2
+
+
+def test_signature_keeps_the_line_number_of_the_origin():
+    def at_line(lineno: int) -> Exception:
+        code = compile(
+            "\n" * (lineno - 1) + "raise ValueError('boom')", "mod.py", "exec"
+        )
+        try:
+            exec(code)
+        except Exception as e:
+            return e
+        raise AssertionError  # pragma: no cover
+
+    first = Trigger._exception_signature(at_line(1200), "Failed")
+    second = Trigger._exception_signature(at_line(1300), "Failed")
+    assert "mod.py:1200" in first
+    assert first != second
+
+
+def test_events_cancel_a_scheduled_pause(connector):
+    connector._pause_until = time.monotonic() + 300
+    connector.reset_error_count()
+    assert connector._pause_until is None

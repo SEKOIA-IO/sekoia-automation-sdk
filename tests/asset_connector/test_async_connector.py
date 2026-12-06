@@ -1562,3 +1562,22 @@ async def test_async_run_waits_after_errors_without_blocking(
         await connector.async_run()
 
     wait.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_async_run_applies_a_pause_decided_within_a_cycle(
+    test_async_asset_connector,
+):
+    """Errors caught within a completed cycle still pause the connector."""
+    connector = test_async_asset_connector
+    connector.asset_fetch_cycle = AsyncMock()
+
+    async def stop_during_wait():
+        connector._stop_event.set()
+
+    with patch.object(
+        connector, "async_wait_after_errors", side_effect=stop_during_wait
+    ) as wait:
+        await connector.async_run()
+
+    wait.assert_awaited_once()

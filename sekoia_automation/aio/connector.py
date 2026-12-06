@@ -227,6 +227,8 @@ class AsyncConnector(Connector, ABC):
         while self.running:
             try:
                 await self.async_next_run()
+                # Errors caught within the run may have decided a pause
+                await self.async_wait_after_errors()
             except Exception as e:
                 self.log_exception(
                     e,

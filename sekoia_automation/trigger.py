@@ -477,6 +477,7 @@ class Trigger(ModuleItem):
         self._error_count = 0
         self._last_error_time = None
         self._last_counted_error_time = None
+        self._pause_until = None
         self._last_events_time = datetime.now(UTC).replace(tzinfo=None)
 
     def log_exception(self, exception: Exception, **kwargs):
@@ -497,7 +498,9 @@ class Trigger(ModuleItem):
         with self._logged_tracebacks_lock:
             signature = self._exception_signature(exception, message)
             already_logged = signature in self._logged_tracebacks
-            self._logged_tracebacks[signature] = True
+            if not already_logged:
+                # Only on a full report: the window starts with the last one
+                self._logged_tracebacks[signature] = True
         if already_logged:
             self._logger.error(
                 f"{message}: {type(exception).__name__}: {exception} "
@@ -521,8 +524,10 @@ class Trigger(ModuleItem):
         origin = ""
         if frames := traceback.extract_tb(exception.__traceback__):
             origin = f"{frames[-1].filename}:{frames[-1].lineno}"
-        return normalize_log_message(
-            f"{origin}|{message}|{type(exception).__name__}: {exception}"
+        # The origin is kept as is: its line number must not be normalized
+        return (
+            f"{origin}|{normalize_log_message(message)}|"
+            f"{type(exception).__name__}: {normalize_log_message(str(exception))}"
         )
 
     def _count_error(self) -> None:

@@ -34,7 +34,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Async connectors reset their consecutive error count when they push events.
+- Connectors reset their consecutive error count once the intake accepts
+  events, chunk by chunk, instead of before sending them. Async connectors did
+  not reset it at all.
 - `sync-library` clears the feature flags of a connector whose JSON no longer
   declares `feature_flags`. The key was never sent, so the connector stayed
   hidden behind its old flag until the JSON carried `"feature_flags": []`.

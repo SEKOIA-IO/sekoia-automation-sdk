@@ -121,6 +121,11 @@ class AsyncConnector(Connector, ABC):
                     result = await response.json()
                     events_ids.extend(result.get("event_ids", []))
 
+        # Reset the consecutive error count as soon as the intake accepts events,
+        # whatever happens to the other chunks
+        if events_ids:
+            self.reset_error_count()
+
         return events_ids
 
     @property
@@ -155,11 +160,6 @@ class AsyncConnector(Connector, ABC):
             ]
             async for ids in limit_concurrency(forwarders, self.max_concurrency_tasks):
                 result_ids.extend(ids)
-
-        # Reset the consecutive error count once events were accepted only:
-        # nothing to send, or an intake refusing them, is no sign of progress
-        if result_ids:
-            self.reset_error_count()
 
         return result_ids
 

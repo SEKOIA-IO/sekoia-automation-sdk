@@ -471,22 +471,22 @@ async def test_async_push_events_5xx_raises_exception(
 
 
 @pytest.mark.asyncio
-async def test_push_data_to_intakes_resets_the_errors_once_events_were_accepted(
-    async_connector,
-):
+async def test_each_accepted_chunk_resets_the_errors(async_connector):
+    """Nothing sent, or refused, is no progress; each accepted chunk is."""
+    url = urljoin(async_connector.configuration.intake_server, "batch")
     async_connector._error_count = 7
 
-    # Nothing to send: no progress
     await async_connector.push_data_to_intakes([])
     assert async_connector._error_count == 7
 
-    # The intake accepted no event: no progress either
-    with patch.object(async_connector, "_async_send_chunk", AsyncMock(return_value=[])):
+    with aioresponses() as mocked_responses:
+        mocked_responses.post(url, status=200, payload={"event_ids": []})
         await async_connector.push_data_to_intakes(["event"])
     assert async_connector._error_count == 7
 
-    with patch.object(
-        async_connector, "_async_send_chunk", AsyncMock(return_value=["001"])
-    ):
-        await async_connector.push_data_to_intakes(["event"])
+    with aioresponses() as mocked_responses:
+        mocked_responses.post(url, status=200, payload={"event_ids": ["001"]})
+        async with async_connector.session() as session:
+            await async_connector._async_send_chunk(session, url, 0, ["event"])
+    # Reset by the chunk itself, before the other chunks are awaited
     assert async_connector._error_count == 0

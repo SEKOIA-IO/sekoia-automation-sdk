@@ -445,3 +445,24 @@ def test_push_events_5xx_uses_standard_retry(test_connector, mocked_trigger_logs
 
     result = test_connector.push_events_to_intakes(EVENTS)
     assert result == ["001", "002"]
+
+
+def test_push_events_to_intakes_resets_the_errors_once_accepted(
+    test_connector, mocked_trigger_logs
+):
+    """Nothing sent, or refused, is no progress; an accepted chunk is."""
+    url = "https://intake.sekoia.io/batch"
+    test_connector._retry = lambda: Retrying(reraise=True, stop=stop_after_attempt(1))
+    test_connector._error_count = 7
+
+    mocked_trigger_logs.post(url, status_code=504)
+    test_connector.push_events_to_intakes(EVENTS)
+    assert test_connector._error_count == 7
+
+    mocked_trigger_logs.post(url, json={"event_ids": []})
+    test_connector.push_events_to_intakes(EVENTS)
+    assert test_connector._error_count == 7
+
+    mocked_trigger_logs.post(url, json={"event_ids": ["001", "002"]})
+    test_connector.push_events_to_intakes(EVENTS)
+    assert test_connector._error_count == 0

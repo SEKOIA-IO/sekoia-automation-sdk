@@ -160,6 +160,10 @@ class Connector(Trigger, MetricsMixin, ABC):
                     )
                     res.raise_for_status()
             collect_ids[chunk_index] = res.json().get("event_ids", [])
+            # Reset the consecutive error count as soon as the intake accepts
+            # events, whatever happens to the other chunks
+            if collect_ids[chunk_index]:
+                self.reset_error_count()
         except Exception as ex:
             message = f"Failed to forward {len(chunk)} events"
             self.log(message=message, level="error")
@@ -194,8 +198,7 @@ class Connector(Trigger, MetricsMixin, ABC):
         if not events:
             return []
 
-        # Reset the consecutive error count
-        self.reset_error_count()
+        self._last_events_time = datetime.now(UTC).replace(tzinfo=None)
         if intake_server := self.configuration.intake_server:
             batch_api = urljoin(intake_server, "batch")
         else:

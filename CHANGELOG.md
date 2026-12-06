@@ -21,11 +21,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stops connectors and asset connectors, as the exceptions raised out of `run`
   already did, with the same grace period. Errors more than 15 minutes apart do
   not count as a streak. Triggers are unchanged.
-- Warning and error logs differing only by identifiers, counters or dates are
-  grouped by the log rate limit, and the next log sent tells how many similar
-  ones were left out.
-- An exception logged again within 10 minutes is written on one line, without
-  its traceback nor a Sentry event.
+- Warning and error logs differing only by identifiers, dates or numbers of 4
+  digits or more are grouped by the log rate limit, and the next log sent tells
+  how many similar ones were left out. HTTP statuses stay apart.
+- An exception raised at the same place and logged again within 10 minutes is
+  written on one line, without its traceback nor a Sentry event.
+- Errors logged from an event loop never block it: the async loops of the SDK
+  wait for the pause themselves.
 - Asset connectors wait for the rest of their frequency after a cycle that
   fetched assets, instead of starting the next cycle right away and pushing the
   same inventory again until the push rate limit stops them.

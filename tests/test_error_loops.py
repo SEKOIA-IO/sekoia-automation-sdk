@@ -1,6 +1,8 @@
 """Connectors retrying a permanent error in a loop: log grouping, pauses, stop."""
 
+import asyncio
 import datetime
+import time
 from datetime import UTC, timedelta
 from unittest.mock import patch
 
@@ -50,16 +52,28 @@ def test_normalize_log_message():
         normalize_log_message(
             "Skipping user fc62d806-779f-4d1c-94a3-f93152ac6311: Error 403"
         )
-        == "Skipping user <uuid>: Error <n>"
+        == "Skipping user <uuid>: Error 403"
     )
     assert (
         normalize_log_message("Client id f789115340f149fe8d393628c2337977 not found")
         == "Client id <hex> not found"
     )
     assert (
-        normalize_log_message("Chunk 3 error (422) on attempt 2")
-        == "Chunk <n> error (<n>) on attempt <n>"
+        normalize_log_message("Fetch from 2026-11-06T09:13:44.410934Z, lag 86225 s")
+        == "Fetch from <date>, lag <n> s"
     )
+    # Short numbers tell HTTP statuses apart
+    assert normalize_log_message("HTTP 401 on attempt 2") == "HTTP 401 on attempt 2"
+
+
+def test_different_http_statuses_are_not_grouped(mocked_trigger_logs):
+    trigger = DummyTrigger()
+    trigger.LOGS_MAX_BATCH_SIZE = 0
+
+    trigger.log("Request failed with HTTP 401", "error")
+    trigger.log("Request failed with HTTP 503", "error")
+
+    assert mocked_trigger_logs.call_count == 2
 
 
 def test_errors_differing_by_identifiers_are_rate_limited(mocked_trigger_logs):
@@ -105,6 +119,26 @@ def test_repeated_exception_logged_once_with_traceback(mocked_trigger_logs):
     assert with_traceback.call_count == 1
     assert one_line.call_count == 1
     assert "traceback already logged" in one_line.call_args[0][0]
+
+
+def test_same_exception_from_another_place_keeps_its_traceback(mocked_trigger_logs):
+    trigger = DummyTrigger()
+
+    def elsewhere(exception):
+        try:
+            raise exception
+        except Exception as e:
+            return e
+
+    with (
+        patch("sentry_sdk.capture_exception") as capture,
+        patch.object(trigger._logger, "exception") as with_traceback,
+    ):
+        trigger.log_exception(_raise(ValueError("Invalid token")))
+        trigger.log_exception(elsewhere(ValueError("Invalid token")))
+
+    assert capture.call_count == 2
+    assert with_traceback.call_count == 2
 
 
 def test_triggers_are_not_paused_by_default(mocked_trigger_logs):
@@ -205,13 +239,60 @@ def test_connector_just_started_does_not_send_a_critical_log(connector):
 
 def test_trigger_does_not_send_a_critical_log_for_logged_errors(mocked_trigger_logs):
     trigger = DummyTrigger()
+    trigger.ERROR_COUNT_MIN_INTERVAL = 0  # count every error
     trigger._startup_time = _now() - timedelta(hours=2)
     trigger._last_events_time = _now() - timedelta(hours=2)
 
     for _ in range(20):
         trigger.log_exception(_raise(ValueError("boom")))
 
+    assert trigger._error_count == 20
     assert trigger._critical_log_sent is False
+
+
+def test_connector_about_to_be_stopped_waits_the_longest(connector):
+    connector._error_count = connector.ERROR_THROTTLE_THRESHOLD
+    connector._critical_log_sent = True
+    with patch.object(connector._stop_event, "wait") as wait:
+        connector.log_exception(_raise(ValueError("Client id not found")))
+
+    assert wait.call_args.args[0] >= 0.8 * connector.ERROR_THROTTLE_MAX_WAIT
+
+
+@pytest.mark.asyncio
+async def test_errors_logged_from_an_event_loop_never_block_it(connector):
+    connector._error_count = connector.ERROR_THROTTLE_THRESHOLD
+    with patch.object(connector._stop_event, "wait") as blocking_wait:
+        connector.log_exception(_raise(ValueError("Client id not found")))
+
+    blocking_wait.assert_not_called()
+    assert connector._pause_until is not None
+
+    with patch.object(connector, "async_wait") as async_wait:
+        await connector.async_wait_after_errors()
+    async_wait.assert_awaited_once()
+    assert 0 < async_wait.call_args.args[0] <= 1
+    assert connector._pause_until is None
+
+    # Nothing decided: nothing to wait for
+    with patch.object(connector, "async_wait") as async_wait:
+        await connector.async_wait_after_errors()
+    async_wait.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_async_wait_returns_when_stopped(connector):
+    connector._stop_event.set()
+    started = time.monotonic()
+    await connector.async_wait(30)
+    assert time.monotonic() - started < 1
+
+
+@pytest.mark.asyncio
+async def test_async_wait_waits(connector):
+    with patch("asyncio.sleep", wraps=asyncio.sleep) as sleep:
+        await connector.async_wait(0.05)
+    assert sleep.await_count >= 1
 
 
 class _Assets(AssetConnectorBase):

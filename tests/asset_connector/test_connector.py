@@ -1485,3 +1485,28 @@ def test_post_assets_to_api_failure_logs_error_detail(test_asset_connector, asse
         ),
         level="error",
     )
+
+
+def test_run_waits_for_the_rest_of_the_frequency_after_assets(test_asset_connector):
+    """A cycle that fetched assets is not followed by another one right away."""
+
+    def productive_cycle():
+        test_asset_connector._last_cycle = (176, 20.0)
+
+    test_asset_connector.asset_fetch_cycle = Mock(side_effect=productive_cycle)
+
+    def stop_during_wait(timeout=None):
+        test_asset_connector._stop_event.set()
+        return True
+
+    with (
+        patch.object(
+            type(test_asset_connector), "frequency", new=property(lambda _: 60)
+        ),
+        patch.object(
+            test_asset_connector._stop_event, "wait", side_effect=stop_during_wait
+        ) as mock_wait,
+    ):
+        test_asset_connector.run()
+
+    mock_wait.assert_called_once_with(40.0)

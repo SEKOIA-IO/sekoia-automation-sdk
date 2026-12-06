@@ -1,7 +1,10 @@
+import asyncio
 import json
 import random
 import re
 import signal
+import time
+import traceback
 from abc import abstractmethod
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -9,7 +12,7 @@ from datetime import UTC, datetime, timedelta
 from functools import cached_property
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from typing import Any, ClassVar
 from uuid import uuid4
 
@@ -38,8 +41,9 @@ from sekoia_automation.utils import (
 
 SCALABILITY_LABEL_NAMES = ("scalable_horizontally", "scalable_vertically")
 
-# Variable parts of a log message (identifiers, counters, dates) that would
-# otherwise make every occurrence of the same error look unique to the rate limit
+# Variable parts of a log message (identifiers, dates, large counters) that would
+# otherwise make every occurrence of the same error look unique to the rate limit.
+# Numbers of up to 3 digits are kept: they tell HTTP statuses apart.
 _VARIABLE_PARTS = (
     (
         re.compile(
@@ -47,8 +51,14 @@ _VARIABLE_PARTS = (
         ),
         "<uuid>",
     ),
+    (
+        re.compile(
+            r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?"
+        ),
+        "<date>",
+    ),
     (re.compile(r"\b[0-9a-fA-F]{16,}\b"), "<hex>"),
-    (re.compile(r"\d+"), "<n>"),
+    (re.compile(r"\d{4,}"), "<n>"),
 )
 
 
@@ -131,6 +141,10 @@ class Trigger(ModuleItem):
         self._rate_limited_logs = TLRUCache(4096, self.log_ttl)
         self._suppressed_logs: LRUCache = LRUCache(4096)
         self._logged_tracebacks: TTLCache = TTLCache(1024, self.TRACEBACK_DEDUP_TTL)
+        self._logged_tracebacks_lock = Lock()
+        # Set instead of pausing when an error is logged from a running event
+        # loop: see `_throttle_errors` and `async_wait_after_errors`
+        self._pause_until: float | None = None
         self._last_error_time: datetime | None = None
         self._last_counted_error_time: datetime | None = None
         self._logs: list[dict] = []
@@ -480,14 +494,16 @@ class Trigger(ModuleItem):
         throttle = kwargs.pop("throttle", True)
         message = kwargs.get("message", "An exception occurred")
 
-        signature = normalize_log_message(f"{type(exception).__name__}: {exception}")
-        if signature in self._logged_tracebacks:
+        with self._logged_tracebacks_lock:
+            signature = self._exception_signature(exception, message)
+            already_logged = signature in self._logged_tracebacks
+            self._logged_tracebacks[signature] = True
+        if already_logged:
             self._logger.error(
                 f"{message}: {type(exception).__name__}: {exception} "
                 "(traceback already logged)"
             )
         else:
-            self._logged_tracebacks[signature] = True
             super().log_exception(exception, **kwargs)
 
         # Send error to the API
@@ -495,6 +511,19 @@ class Trigger(ModuleItem):
 
         if throttle:
             self._count_error()
+
+    @staticmethod
+    def _exception_signature(exception: Exception, message: str) -> str:
+        """
+        What tells two logged exceptions apart: where they were raised, the
+        message they were logged with, their type and their normalized text.
+        """
+        origin = ""
+        if frames := traceback.extract_tb(exception.__traceback__):
+            origin = f"{frames[-1].filename}:{frames[-1].lineno}"
+        return normalize_log_message(
+            f"{origin}|{message}|{type(exception).__name__}: {exception}"
+        )
 
     def _count_error(self) -> None:
         """
@@ -551,7 +580,30 @@ class Trigger(ModuleItem):
             f"Pausing {wait:.0f} seconds before the next attempt",
             level="warning",
         )
-        self._stop_event.wait(wait)
+
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            self._stop_event.wait(wait)
+        else:
+            # Never block an event loop: the async loops of the SDK wait for
+            # this pause themselves, with `async_wait_after_errors`
+            self._pause_until = time.monotonic() + wait
+
+    async def async_wait(self, seconds: float) -> None:
+        """Wait without blocking the event loop, until stopped at the latest."""
+        deadline = time.monotonic() + seconds
+        while self.running and (remaining := deadline - time.monotonic()) > 0:
+            await asyncio.sleep(min(remaining, 1.0))
+
+    async def async_wait_after_errors(self) -> None:
+        """Wait for the pause decided by an error logged from the event loop."""
+        if self._pause_until is None:
+            return
+        remaining = self._pause_until - time.monotonic()
+        self._pause_until = None
+        if remaining > 0:
+            await self.async_wait(remaining)
 
     def log_ttl(self, _key: str, _, now):
         ttu = self.LOGS_RATE_LIMIT.get(_key.split(":")[0], 0)

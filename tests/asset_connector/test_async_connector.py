@@ -1516,3 +1516,49 @@ async def test_post_assets_to_api_failure_logs_raw_text_body(
         ),
         level="error",
     )
+
+
+@pytest.mark.asyncio
+async def test_async_run_waits_for_the_rest_of_the_frequency_after_assets(
+    test_async_asset_connector,
+):
+    """A cycle that fetched assets is not followed by another one right away."""
+    connector = test_async_asset_connector
+
+    async def productive_cycle():
+        connector._last_cycle = (176, 20.0)
+
+    connector.asset_fetch_cycle = AsyncMock(side_effect=productive_cycle)
+
+    async def stop_during_wait(seconds):
+        connector._stop_event.set()
+
+    with (
+        patch.object(type(connector), "frequency", new=property(lambda _: 60)),
+        patch.object(connector, "async_wait", side_effect=stop_during_wait) as wait,
+    ):
+        await connector.async_run()
+
+    wait.assert_awaited_once_with(40.0)
+
+
+@pytest.mark.asyncio
+async def test_async_run_waits_after_errors_without_blocking(
+    test_async_asset_connector,
+):
+    """An error in the async loop is followed by the pause it decided."""
+    connector = test_async_asset_connector
+    connector.asset_fetch_cycle = AsyncMock(side_effect=ValueError("boom"))
+
+    async def stop_during_wait():
+        connector._stop_event.set()
+
+    with (
+        patch.object(connector, "log_exception"),
+        patch.object(
+            connector, "async_wait_after_errors", side_effect=stop_during_wait
+        ) as wait,
+    ):
+        await connector.async_run()
+
+    wait.assert_awaited_once()

@@ -450,7 +450,7 @@ class AsyncAssetConnector(AssetConnectorBase):
                     await self.asset_fetch_cycle()
                     if wait := self._rest_of_frequency():
                         self.log(message=f"Next run in {wait:.0f} seconds")
-                        await asyncio.to_thread(self._stop_event.wait, wait)
+                        await self.async_wait(wait)
                 except AssetConnectorRateLimitError as e:
                     self.log(
                         message=f"Rate limit hit, pausing connector "
@@ -468,6 +468,7 @@ class AsyncAssetConnector(AssetConnectorBase):
                         message=f"Error while running asset connector "
                         f"{self.connector_name}",
                     )
+                    await self.async_wait_after_errors()
         finally:
             # Clean up session on exit
             if self._session:

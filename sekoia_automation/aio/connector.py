@@ -232,6 +232,7 @@ class AsyncConnector(Connector, ABC):
                     e,
                     message=f"Error while running connector {self.connector_name}",
                 )
+                await self.async_wait_after_errors()
 
                 if self.frequency:
                     await asyncio.sleep(self.frequency)

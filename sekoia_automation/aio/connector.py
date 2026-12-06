@@ -18,6 +18,7 @@ from sekoia_automation.connector import (
     DefaultConnectorConfiguration,
     EventType,
 )
+from sekoia_automation.exceptions import IntakeError
 from sekoia_automation.module import Module
 
 
@@ -110,7 +111,7 @@ class AsyncConnector(Connector, ABC):
                             f"Chunk {chunk_index} error ({response.status}) "
                             f"on attempt {attempt.retry_state.attempt_number}: {error}"
                         )
-                        exception = RuntimeError(error_message)
+                        exception = IntakeError(error_message)
 
                         # The intake is not the connector: its errors don't
                         # count as the connector's own failures
@@ -237,6 +238,9 @@ class AsyncConnector(Connector, ABC):
                 self.log_exception(
                     e,
                     message=f"Error while running connector {self.connector_name}",
+                    # Intake failures are not the connector's own errors,
+                    # even once the retries are exhausted
+                    throttle=not isinstance(e, IntakeError),
                 )
                 await self.async_wait_after_errors()
 

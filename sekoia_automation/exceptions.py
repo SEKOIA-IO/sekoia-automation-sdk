@@ -14,6 +14,10 @@ class SendEventError(AutomationSDKError):
         self.status_code = status_code
 
 
+class IntakeError(RuntimeError):
+    """The intake refused a chunk of events, after all the retries."""
+
+
 class CommandNotFoundError(AutomationSDKError):
     pass
 

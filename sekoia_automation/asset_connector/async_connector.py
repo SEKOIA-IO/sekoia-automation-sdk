@@ -97,12 +97,16 @@ class AsyncAssetConnector(AssetConnectorBase):
                                         e,
                                         message="Failed to parse JSON response from "
                                         "Sekoia.io asset connector API",
+                                        # Sekoia.io platform error
+                                        throttle=False,
                                     )
                                     return None
         except TimeoutError as ex:
             self.log_exception(
                 ex,
                 message="Timeout while pushing assets to Sekoia.io asset connector API",
+                # A Sekoia.io platform error, not the connector's own
+                throttle=False,
             )
             return None
 
@@ -130,6 +134,8 @@ class AsyncAssetConnector(AssetConnectorBase):
 
         # Update checkpoint on success
         await self.update_checkpoint()
+        # Assets reached Sekoia.io: the connector works
+        self.reset_error_count()
 
         self.log(
             message=f"Successfully posted {asset_count} assets "
@@ -189,6 +195,8 @@ class AsyncAssetConnector(AssetConnectorBase):
                     ex,
                     message=f"Unable to get the status of the asset push task "
                     f"{task_id}",
+                    # A Sekoia.io platform error, not the connector's own
+                    throttle=False,
                 )
                 self._disable_task_wait()
                 return
@@ -211,6 +219,8 @@ class AsyncAssetConnector(AssetConnectorBase):
                     ex,
                     message=f"Failed to parse the status of the asset push task "
                     f"{task_id}",
+                    # A Sekoia.io platform error, not the connector's own
+                    throttle=False,
                 )
                 self._disable_task_wait()
                 return
@@ -426,6 +436,10 @@ class AsyncAssetConnector(AssetConnectorBase):
         processing_end = time.time()
         processing_time = processing_end - processing_start
 
+        # Kept for `run`, which waits the rest of the frequency when assets
+        # were fetched (see `_wait_after_cycle`)
+        self._last_cycle = (total_number_of_assets, processing_time)
+
         # Compute the remaining sleeping time.
         # If greater than 0 and no messages where fetched, pause the connector
         delta_sleep = self.frequency - processing_time
@@ -442,6 +456,11 @@ class AsyncAssetConnector(AssetConnectorBase):
             while self.running:
                 try:
                     await self.asset_fetch_cycle()
+                    # Errors caught within the cycle may have decided a pause
+                    await self.async_wait_after_errors()
+                    if wait := self._rest_of_frequency():
+                        self.log(message=f"Next run in {wait:.0f} seconds")
+                        await self.async_wait(wait)
                 except AssetConnectorRateLimitError as e:
                     self.log(
                         message=f"Rate limit hit, pausing connector "
@@ -459,6 +478,7 @@ class AsyncAssetConnector(AssetConnectorBase):
                         message=f"Error while running asset connector "
                         f"{self.connector_name}",
                     )
+                    await self.async_wait_after_errors()
         finally:
             # Clean up session on exit
             if self._session:

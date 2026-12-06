@@ -34,6 +34,31 @@ class AssetConnectorBase(Trigger):
     schema-fingerprint logic for both AssetConnector and AsyncAssetConnector.
     """
 
+    # An asset connector failing in a loop is paused, then stopped (see Trigger)
+    ERROR_THROTTLE_THRESHOLD = 10
+    CRITICAL_ON_LOGGED_ERRORS = True
+
+    # (number of assets fetched, processing time) of the last fetch cycle
+    _last_cycle: tuple[int, float] | None = None
+
+    def _rest_of_frequency(self) -> float:
+        """
+        Seconds to wait before the next fetch cycle, when the last one fetched
+        assets.
+
+        A cycle that fetched nothing already waited the rest of the frequency.
+        One that fetched assets did not: starting the next cycle right away
+        would fetch and push the same inventory again and again, and run into
+        the push rate limit.
+        """
+        cycle, self._last_cycle = self._last_cycle, None
+        if not cycle:
+            return 0.0
+        number_of_assets, processing_time = cycle
+        if number_of_assets == 0:
+            return 0.0
+        return max(self.frequency - processing_time, 0.0)
+
     ASSET_SCHEMA_FIELDS_FILE = "asset_schema_fields.json"
     CONNECTOR_CONFIGURATION_FILE_NAME = "connector_configuration"
     PRODUCTION_BASE_URL = "https://api.sekoia.io"

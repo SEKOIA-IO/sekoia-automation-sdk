@@ -3,7 +3,7 @@
 from collections.abc import AsyncGenerator
 from datetime import datetime
 from posixpath import join as urljoin
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from aiolimiter import AsyncLimiter
@@ -12,6 +12,7 @@ from faker import Faker
 from tenacity import Retrying, stop_after_attempt, wait_none
 
 from sekoia_automation.aio.connector import AsyncConnector
+from sekoia_automation.exceptions import IntakeError
 
 
 class DummyAsyncConnector(AsyncConnector):
@@ -468,3 +469,47 @@ async def test_async_push_events_5xx_raises_exception(
     assert "Chunk 0 error (503) on attempt 1: Service unavailable" in str(
         exc_info.value
     )
+
+
+@pytest.mark.asyncio
+async def test_each_accepted_chunk_resets_the_errors(async_connector):
+    """Nothing sent, or refused, is no progress; each accepted chunk is."""
+    url = urljoin(async_connector.configuration.intake_server, "batch")
+    async_connector._error_count = 7
+
+    await async_connector.push_data_to_intakes([])
+    assert async_connector._error_count == 7
+
+    with aioresponses() as mocked_responses:
+        mocked_responses.post(url, status=200, payload={"event_ids": []})
+        await async_connector.push_data_to_intakes(["event"])
+    assert async_connector._error_count == 7
+
+    with aioresponses() as mocked_responses:
+        mocked_responses.post(url, status=200, payload={"event_ids": ["001"]})
+        async with async_connector.session() as session:
+            await async_connector._async_send_chunk(session, url, 0, ["event"])
+    # Reset by the chunk itself, before the other chunks are awaited
+    assert async_connector._error_count == 0
+
+
+@pytest.mark.parametrize(
+    "exception,expected_count",
+    [(IntakeError("Chunk 0 error (503)"), 0), (ValueError("boom"), 1)],
+)
+async def test_async_run_does_not_count_intake_failures(
+    storage, mocked_trigger_logs, faker: Faker, exception, expected_count
+):
+    """Intake failures reaching async_run don't count as connector errors."""
+    with patch("sentry_sdk.set_tag"):
+        connector = DummyAsyncConnector(data_path=storage)
+    connector.configuration = {"intake_key": "", "intake_server": faker.uri()}
+
+    async def next_run():
+        connector.stop()
+        raise exception
+
+    connector.async_next_run = next_run  # type: ignore[method-assign]
+    await connector.async_run()
+
+    assert connector._error_count == expected_count

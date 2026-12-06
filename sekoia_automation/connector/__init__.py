@@ -40,6 +40,10 @@ class Connector(Trigger, MetricsMixin, ABC):
     CONNECTOR_CONFIGURATION_FILE_NAME = "connector_configuration"
     seconds_without_events = 3600 * 6
 
+    # A connector failing in a loop is paused, then stopped (see Trigger)
+    ERROR_THROTTLE_THRESHOLD = 10
+    CRITICAL_ON_LOGGED_ERRORS = True
+
     # Required for Pydantic to correctly type the configuration object
     configuration: DefaultConnectorConfiguration  # type: ignore[override]
 
@@ -156,10 +160,16 @@ class Connector(Trigger, MetricsMixin, ABC):
                     )
                     res.raise_for_status()
             collect_ids[chunk_index] = res.json().get("event_ids", [])
+            # Reset the consecutive error count as soon as the intake accepts
+            # events, whatever happens to the other chunks
+            if collect_ids[chunk_index]:
+                self.reset_error_count()
         except Exception as ex:
             message = f"Failed to forward {len(chunk)} events"
             self.log(message=message, level="error")
-            self.log_exception(ex, message=message)
+            # The intake is not the connector: its errors don't count as the
+            # connector's own failures
+            self.log_exception(ex, message=message, throttle=False)
 
     @property
     def frequency(self) -> int:
@@ -188,8 +198,6 @@ class Connector(Trigger, MetricsMixin, ABC):
         if not events:
             return []
 
-        # Reset the consecutive error count
-        self._error_count = 0
         self._last_events_time = datetime.now(UTC).replace(tzinfo=None)
         if intake_server := self.configuration.intake_server:
             batch_api = urljoin(intake_server, "batch")

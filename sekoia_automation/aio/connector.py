@@ -18,6 +18,7 @@ from sekoia_automation.connector import (
     DefaultConnectorConfiguration,
     EventType,
 )
+from sekoia_automation.exceptions import IntakeError
 from sekoia_automation.module import Module
 
 
@@ -110,14 +111,21 @@ class AsyncConnector(Connector, ABC):
                             f"Chunk {chunk_index} error ({response.status}) "
                             f"on attempt {attempt.retry_state.attempt_number}: {error}"
                         )
-                        exception = RuntimeError(error_message)
+                        exception = IntakeError(error_message)
 
-                        self.log_exception(exception)
+                        # The intake is not the connector: its errors don't
+                        # count as the connector's own failures
+                        self.log_exception(exception, throttle=False)
 
                         raise exception
 
                     result = await response.json()
                     events_ids.extend(result.get("event_ids", []))
+
+        # Reset the consecutive error count as soon as the intake accepts events,
+        # whatever happens to the other chunks
+        if events_ids:
+            self.reset_error_count()
 
         return events_ids
 
@@ -224,11 +232,17 @@ class AsyncConnector(Connector, ABC):
         while self.running:
             try:
                 await self.async_next_run()
+                # Errors caught within the run may have decided a pause
+                await self.async_wait_after_errors()
             except Exception as e:
                 self.log_exception(
                     e,
                     message=f"Error while running connector {self.connector_name}",
+                    # Intake failures are not the connector's own errors,
+                    # even once the retries are exhausted
+                    throttle=not isinstance(e, IntakeError),
                 )
+                await self.async_wait_after_errors()
 
                 if self.frequency:
                     await asyncio.sleep(self.frequency)

@@ -9,7 +9,7 @@ from unittest import mock
 import boto3
 import pytest
 from botocore.config import Config
-from s3path import S3Path
+from s3path import S3Path, configuration_map
 
 from sekoia_automation import storage as storage_module
 from sekoia_automation.storage import (
@@ -93,8 +93,12 @@ def test_persistentjson_dump_always_writes(storage):
 def test_write_bytes_s3_single_put():
     resource = mock.Mock()
     path = S3Path("/bucket/dir/file.json")
-    with mock.patch.dict(storage_module._S3_RESOURCES, {"/bucket": resource}):
+    with mock.patch.object(
+        configuration_map, "get_configuration", return_value=(resource, None)
+    ) as get_configuration:
         write_bytes(path, b"data")
+
+    get_configuration.assert_called_once_with(path)
 
     resource.meta.client.put_object.assert_called_once_with(
         Bucket="bucket", Key="dir/file.json", Body=b"data"
@@ -106,7 +110,9 @@ def test_write_bytes_s3_large_payload_uses_multipart():
     path = S3Path("/bucket/file.json")
     data = b"x" * (SINGLE_PUT_MAX_SIZE + 1)
     with (
-        mock.patch.dict(storage_module._S3_RESOURCES, {"/bucket": resource}),
+        mock.patch.object(
+            configuration_map, "get_configuration", return_value=(resource, None)
+        ),
         mock.patch.object(S3Path, "open", mock.mock_open()) as open_mock,
     ):
         write_bytes(path, data)
@@ -115,31 +121,6 @@ def test_write_bytes_s3_large_payload_uses_multipart():
     open_mock.assert_called_once_with("wb")
     written = b"".join(c.args[0] for c in open_mock.return_value.write.call_args_list)
     assert written == data
-
-
-def test_write_bytes_s3_uses_the_resource_of_the_closest_registered_path():
-    bucket_resource = mock.Mock()
-    folder_resource = mock.Mock()
-    registered = {"/bucket": bucket_resource, "/bucket/folder": folder_resource}
-    with mock.patch.dict(storage_module._S3_RESOURCES, registered):
-        write_bytes(S3Path("/bucket/folder/file.json"), b"data")
-        write_bytes(S3Path("/bucket/other/file.json"), b"data")
-
-    folder_resource.meta.client.put_object.assert_called_once_with(
-        Bucket="bucket", Key="folder/file.json", Body=b"data"
-    )
-    bucket_resource.meta.client.put_object.assert_called_once_with(
-        Bucket="bucket", Key="other/file.json", Body=b"data"
-    )
-
-
-def test_write_bytes_s3_unknown_bucket_uses_open():
-    path = S3Path("/unregistered/file.json")
-    with mock.patch.object(S3Path, "open", mock.mock_open()) as open_mock:
-        write_bytes(path, b"data")
-
-    open_mock.assert_called_once_with("wb")
-    open_mock.return_value.write.assert_called_once_with(b"data")
 
 
 def test_write_bytes_local(storage):
@@ -269,6 +250,9 @@ def test_get_s3_data_path(tls_storage):
     )
     with mock.patch.dict(os.environ, mocked), mock.patch("boto3.resource") as m:
         get_s3_data_path()
+        # write_bytes sends single requests through the registered resource
+        resource, _ = configuration_map.get_configuration(S3Path("/bucket/file"))
+        assert resource is m.return_value
         first_call = m.mock_calls[0]
         assert first_call.args == ("s3",)
 

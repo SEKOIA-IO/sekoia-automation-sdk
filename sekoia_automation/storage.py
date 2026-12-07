@@ -1,11 +1,14 @@
+import threading
 import uuid
 from functools import lru_cache
 from json.decoder import JSONDecodeError
 from pathlib import Path
+from weakref import WeakValueDictionary
 
 import boto3
 import orjson
 from botocore.config import Config
+from loguru import logger
 from s3path import S3Path, register_configuration_parameter
 from tenacity import retry, stop_after_attempt, wait_exponential
 
@@ -126,12 +129,56 @@ def get_data_path(configuration: Configuration | None = None) -> Path:
     return path
 
 
+class _SharedJSONState:
+    """In-memory content of a JSON file and the lock guarding its transactions.
+
+    One instance exists per file and process, shared by every `PersistentJSON`
+    opened on that file.
+    """
+
+    __slots__ = ("__weakref__", "data", "loaded", "lock")
+
+    def __init__(self) -> None:
+        self.data: dict = {}
+        # Whether the file was read, even if it was missing or empty
+        self.loaded = False
+        self.lock = threading.RLock()
+
+
+# Shared state per file, kept alive as long as a `PersistentJSON` uses it
+_SHARED_STATES: "WeakValueDictionary[tuple[str, str], _SharedJSONState]" = (
+    WeakValueDictionary()
+)
+_SHARED_STATES_LOCK = threading.Lock()
+
+
+def _storage_key(filepath: Path) -> tuple[str, str]:
+    """Return the identity of the file on its backend."""
+    if isinstance(filepath, S3Path):
+        return "s3", f"{filepath.bucket}/{filepath.key}"
+    return "local", str(filepath.resolve())
+
+
+def _get_shared_state(filepath: Path) -> _SharedJSONState:
+    key = _storage_key(filepath)
+    with _SHARED_STATES_LOCK:
+        state = _SHARED_STATES.get(key)
+        if state is None:
+            state = _SharedJSONState()
+            _SHARED_STATES[key] = state
+        return state
+
+
 class PersistentJSON:
     """This class can be used to easily synchronize JSON Serializable dicts
     with files on disk.
 
     It can be used as a faster / less risky alternative to `shelve` when
     the dict is JSON Serializable.
+
+    All the instances opened on the same file in a process share the same data
+    and lock: using the context manager is a transaction, so an instance never
+    writes back keys that another instance changed in the meantime.
 
     Args:
     ----
@@ -147,7 +194,15 @@ class PersistentJSON:
         else:
             self._filepath = data_path / filepath
 
-        self._data: dict = {}
+        self._state = _get_shared_state(self._filepath)
+
+    @property
+    def _data(self) -> dict:
+        return self._state.data
+
+    @_data.setter
+    def _data(self, value: dict) -> None:
+        self._state.data = value
 
     @retry(
         reraise=True,
@@ -156,13 +211,22 @@ class PersistentJSON:
         retry_error_callback=capture_retry_error,
     )
     def load(self):
-        if not self._data and self._filepath.is_file():
-            with self._filepath.open("r") as fd:
-                try:
-                    self._data = orjson.loads(fd.read().encode("utf-8"))
-                except JSONDecodeError:
-                    # The content is not valid json
-                    self._data = {}
+        with self._state.lock:
+            if self._state.loaded:
+                return
+
+            if self._filepath.is_file():
+                with self._filepath.open("rb") as fd:
+                    try:
+                        self._data = orjson.loads(fd.read())
+                    except JSONDecodeError:
+                        logger.warning(
+                            "Invalid JSON content in {filepath}, starting empty",
+                            filepath=str(self._filepath),
+                        )
+                        self._data = {}
+
+            self._state.loaded = True
 
     @retry(
         reraise=True,
@@ -171,18 +235,27 @@ class PersistentJSON:
         retry_error_callback=capture_retry_error,
     )
     def dump(self):
-        with self._filepath.open("wb") as out:
-            data = orjson.dumps(self._data)
-            for chunk in chunks(data, UPLOAD_CHUNK_SIZE):
-                out.write(chunk)
+        with self._state.lock:
+            with self._filepath.open("wb") as out:
+                data = orjson.dumps(self._data)
+                for chunk in chunks(data, UPLOAD_CHUNK_SIZE):
+                    out.write(chunk)
 
     def __enter__(self):
-        self.load()
+        self._state.lock.acquire()
+        try:
+            self.load()
+        except BaseException:
+            self._state.lock.release()
+            raise
 
         return self._data
 
     def __exit__(self, _, __, ___):
-        self.dump()
+        try:
+            self.dump()
+        finally:
+            self._state.lock.release()
 
 
 @retry(

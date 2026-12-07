@@ -19,6 +19,13 @@ PAT = "mock_PAT"
 USER = "mock_username"
 
 
+@pytest.fixture(autouse=True)
+def no_color(monkeypatch):
+    """The assertions read the printed messages without ANSI escape codes"""
+    monkeypatch.delenv("FORCE_COLOR", raising=False)
+    monkeypatch.setenv("NO_COLOR", "1")
+
+
 @pytest.fixture
 def module():
     with open("tests/data/sample_module/manifest.json") as f:
@@ -906,9 +913,12 @@ def test_hwl_symbolic_link_directory_refused(tmp_path):
     with pytest.raises(typer.Exit):
         module_files.load_hwl_documents(module_path)
 
+    outside_hwl = tmp_path / "outside_hwl"
+    (outside_hwl / "tables").mkdir(parents=True)
+    (outside_hwl / "tables" / "agents.yml").write_text("kind: table")
     (module_path / "hwl" / "tables").unlink()
     (module_path / "hwl").rmdir()
-    (module_path / "hwl").symlink_to(outside)
+    (module_path / "hwl").symlink_to(outside_hwl)
     with pytest.raises(typer.Exit):
         module_files.load_hwl_documents(module_path)
 

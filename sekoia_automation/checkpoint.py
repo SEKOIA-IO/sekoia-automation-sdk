@@ -6,6 +6,7 @@ from threading import Lock
 from typing import Any
 
 from dateutil.parser import isoparse
+from loguru import logger
 
 from sekoia_automation.storage import PersistentJSON
 
@@ -92,6 +93,11 @@ class CheckpointDatetimeBase(ABC, Checkpoint):
             # if undefined, retrieve events from the {self._start_at} ago
             if most_recent_date_seen_str is None:
                 self._most_recent_date_seen = datetime.now(UTC) - self._start_at
+                logger.warning(
+                    "No checkpoint found{for_subkey}, starting from {start}",
+                    for_subkey=f" for {self._subkey!r}" if self._subkey else "",
+                    start=self._most_recent_date_seen.isoformat(),
+                )
                 return self.from_datetime(self._most_recent_date_seen)
 
             most_recent_date_seen = self.file_to_datetime(most_recent_date_seen_str)
@@ -168,7 +174,7 @@ class CheckpointTimestamp(CheckpointDatetimeBase):
             multiplier = 1_000.0
 
         elif self._time_unit == TimeUnit.NANOSECOND:
-            multiplier = 1_000_000.0
+            multiplier = 1_000_000_000.0
 
         else:
             raise ValueError("There is no such time unit")

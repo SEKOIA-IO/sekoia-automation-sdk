@@ -23,13 +23,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and underscores. Their Docker parameters are their path in the module (e.g.
   `hwl/actions/get_track.yml`). `sync-library` fails on a module that still has
   HWL actions at its root, or on any other file or symbolic link in `hwl`.
+
+## 1.29.1 - 2026-12-07
+
+### Changed
+
 - Add Gitbook support in the documentation generator for automation modules
 
 ### Fixed
 
-- `sync-library` clears the feature flags of a connector whose JSON no longer
-  declares `feature_flags`. The key was never sent, so the connector stayed
-  hidden behind its old flag until the JSON carried `"feature_flags": []`.
+- Share one in-memory copy and one lock per file between `PersistentJSON`
+  instances, so checkpoints on the same `context.json` no longer overwrite
+  each other's offsets and resume from `start_at` after a restart
+- Log a warning when a checkpoint finds no saved offset and starts from
+  `start_at`, and when the file of a `PersistentJSON` is not valid JSON or
+  not valid UTF-8, instead of failing on the latter
+- Convert `CheckpointTimestamp` offsets in `TimeUnit.NANOSECOND` with a
+  factor of 10^9 instead of 10^6, which handled microseconds
+- Clear, in `sync-library`, the feature flags of a connector whose JSON no
+  longer declares `feature_flags`, instead of leaving it hidden behind its old
+  flag
 
 ## 1.29.0 - 2026-11-30
 

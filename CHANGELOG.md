@@ -7,7 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
-## 1.29.2 - 2026-12-04
+### Changed
+
+- Add Gitbook support in the documentation generator for automation modules
 
 ### Fixed
 
@@ -22,15 +24,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Clear, in `sync-library`, the feature flags of a connector whose JSON no
   longer declares `feature_flags`, instead of leaving it hidden behind its old
   flag
-
-## 1.29.1 - 2026-12-03
-
-### Changed
-
-- Add Gitbook support in the documentation generator for automation modules
-
-### Fixed
-
 - `sync-library` clears the feature flags of a connector whose JSON no longer
   declares `feature_flags`. The key was never sent, so the connector stayed
   hidden behind its old flag until the JSON carried `"feature_flags": []`.

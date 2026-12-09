@@ -16,10 +16,10 @@ from tenacity import AsyncRetrying
 
 from sekoia_automation.aio.helpers import get_or_create_event_loop, limit_concurrency
 from sekoia_automation.connector import (
-    INTAKE_RESPONSE_LOG_SIZE,
     Connector,
     DefaultConnectorConfiguration,
     EventType,
+    intake_push_error,
 )
 from sekoia_automation.exceptions import IntakePushError
 from sekoia_automation.module import Module
@@ -100,11 +100,7 @@ class AsyncConnector(Connector, ABC):
         )
 
     async def _async_post_chunk(
-        self,
-        session: ClientSession,
-        url: str,
-        chunk_index: int,
-        request_body: dict,
+        self, session: ClientSession, url: str, request_body: dict
     ) -> str:
         """
         Post a chunk of events to the intake, retrying the errors that may not last
@@ -128,29 +124,23 @@ class AsyncConnector(Connector, ABC):
                     ) as response:
                         status, text = response.status, await response.text()
                 except (ClientError, TimeoutError) as ex:
-                    self._log_failed_attempt(type(ex).__name__)
+                    self._log_failed_attempt(type(ex).__name__, details=str(ex))
                     raise
 
-                if status >= 300:
-                    body = text[:INTAKE_RESPONSE_LOG_SIZE]
-                    error = IntakePushError(
-                        f"Chunk {chunk_index} error ({status}) "
-                        f"on attempt {attempt.retry_state.attempt_number}: {body}",
-                        status_code=status,
-                        body=body,
-                    )
-                    if self._is_retryable_status(status, started_at):
-                        self._log_failed_attempt(f"HTTP {status}: {body}")
-                        raise error
+                if status >= 300 and self._is_retryable_status(status, started_at):
+                    error = intake_push_error(status, text)
+                    self._log_failed_attempt(error.args[0], details=error.body)
+                    raise error
 
         # A definitive error ends the attempts without raising, to not be retried
         if status >= 300:
-            raise error
+            self._on_intake_key_rejected(status, started_at)
+            raise intake_push_error(status, text)
 
         return text
 
     async def _async_send_chunk(
-        self, session: ClientSession, url: str, chunk_index: int, chunk: list[str]
+        self, session: ClientSession, url: str, chunk: list[str]
     ) -> list[str]:
         """
         Send one chunk of events to intakes
@@ -158,7 +148,6 @@ class AsyncConnector(Connector, ABC):
         Args:
             session: ClientSession
             url: str
-            chunk_index: int
             chunk: list[str]
 
         Returns:
@@ -173,7 +162,7 @@ class AsyncConnector(Connector, ABC):
         }
 
         try:
-            text = await self._async_post_chunk(session, url, chunk_index, request_body)
+            text = await self._async_post_chunk(session, url, request_body)
             events_ids: list[str] = orjson.loads(text).get("event_ids", [])
         except IntakePushError as ex:
             self._on_push_failed(len(chunk), ex.status_code)
@@ -212,8 +201,8 @@ class AsyncConnector(Connector, ABC):
 
         async with self.session() as session:
             forwarders = [
-                self._async_send_chunk(session, self._batchapi_url, chunk_index, chunk)
-                for chunk_index, chunk in enumerate(chunks)
+                self._async_send_chunk(session, self._batchapi_url, chunk)
+                for chunk in chunks
             ]
             async for ids in limit_concurrency(forwarders, self.max_concurrency_tasks):
                 result_ids.extend(ids)
@@ -232,20 +221,28 @@ class AsyncConnector(Connector, ABC):
         result_last_event_date: datetime | None = None
         total_number_of_events = 0
         total_number_of_forwarded_events = 0
-        async for data in self.async_iterate():  # type: ignore
-            events, last_event_date = data
-            if last_event_date:  # pragma: no cover
-                if (
-                    not result_last_event_date
-                    or last_event_date > result_last_event_date
-                ):
-                    result_last_event_date = last_event_date
+        try:
+            async for data in self.async_iterate():  # type: ignore
+                events, last_event_date = data
+                if last_event_date:  # pragma: no cover
+                    if (
+                        not result_last_event_date
+                        or last_event_date > result_last_event_date
+                    ):
+                        result_last_event_date = last_event_date
 
-            if events:
-                total_number_of_events += len(events)
-                total_number_of_forwarded_events += len(
-                    await self.push_data_to_intakes(events)
-                )
+                if events:
+                    total_number_of_events += len(events)
+                    total_number_of_forwarded_events += len(
+                        await self.push_data_to_intakes(events)
+                    )
+        finally:
+            # Metric about processing count: the events the intake accepted, also
+            # counted when the push of a next batch fails
+            self.put_forwarded_events(
+                intake_key=self.configuration.intake_key,
+                count=total_number_of_forwarded_events,
+            )
 
         processing_end = time.time()
         processing_time = processing_end - processing_start
@@ -254,12 +251,6 @@ class AsyncConnector(Connector, ABC):
         self.put_forward_events_duration(
             intake_key=self.configuration.intake_key,
             duration=processing_time,
-        )
-
-        # Metric about processing count: the events the intake accepted
-        self.put_forwarded_events(
-            intake_key=self.configuration.intake_key,
-            count=total_number_of_forwarded_events,
         )
 
         # Metric about events lag
@@ -293,10 +284,18 @@ class AsyncConnector(Connector, ABC):
             try:
                 await self.async_next_run()
             except Exception as e:
-                self.log_exception(
-                    e,
-                    message=f"Error while running connector {self.connector_name}",
-                )
+                if isinstance(e, IntakePushError):
+                    # The errors of the intake are not reported to Sentry
+                    self._log_intake(
+                        f"Failed to forward events: {e.args[0]}",
+                        level="error",
+                        details=f"response: {e.body}",
+                    )
+                else:
+                    self.log_exception(
+                        e,
+                        message=f"Error while running connector {self.connector_name}",
+                    )
 
                 if self.frequency:
                     await asyncio.sleep(self.frequency)

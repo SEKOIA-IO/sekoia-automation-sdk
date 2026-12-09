@@ -36,9 +36,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   422 are no longer retried until the intake accepts events again
 - Async connectors wait between two attempts without blocking the event loop
 - Connectors log each failed attempt to push events, instead of only the last
-  one after one hour
+  one after one hour. The errors of the intake are logged locally and sent to
+  the API, rate limited, but no longer reported to Sentry
 - The `forwarded_events` metric counts the events the intake accepted, instead
-  of every event collected
+  of every event collected, also when the push of a next batch fails
 
 
 ### Changed

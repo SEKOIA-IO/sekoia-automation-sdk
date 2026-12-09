@@ -217,7 +217,7 @@ async def test_async_connector_raise_error(
             )
 
         expected_error = (
-            'Chunk 0 error (400) on attempt 1: {"message_error": "custom message"}'
+            'The intake answered HTTP 400: {"message_error": "custom message"}'
         )
 
         with pytest.raises(RuntimeError) as exc_info:
@@ -353,8 +353,10 @@ async def test_async_push_events_422_retries_and_succeeds_second_attempt(
 
     assert result == ["001", "002"]
     async_connector.log.assert_called_once_with(
-        message="Failed to push events to the intake, retrying: HTTP 422: Not ready",
+        message="Failed to push events to the intake, retrying: "
+        "The intake answered HTTP 422: Not ready",
         level="warning",
+        propagate=False,
     )
 
 
@@ -410,14 +412,15 @@ async def test_async_push_events_422_fails_after_max_retries(
             await async_connector.push_data_to_intakes(events)
 
     # The retry policy of the fixture stops after 5 attempts
-    assert "Chunk 0 error (422) on attempt 5: Not ready" in str(exc_info.value)
+    assert exc_info.value.args[0] == "The intake answered HTTP 422: Not ready"
     assert _batch_requests_count(mocked_responses, request_url) == 5
     async_connector.log_exception.assert_not_called()
     async_connector.put_undelivered_events.assert_called_once_with(
         intake_key="", reason="422", count=2
     )
-    # The next 422 will not be retried
-    assert async_connector._intake_key_rejected is True
+    # The retry policy stopped before `intake_key_propagation_delay`: the next 422
+    # are still retried
+    assert async_connector._intake_key_rejected is False
 
 
 @pytest.mark.asyncio
@@ -442,8 +445,9 @@ async def test_async_push_events_other_4xx_fails_immediately(
         with pytest.raises(RuntimeError) as exc_info:
             await async_connector.push_data_to_intakes(events)
 
-    assert f"Chunk 0 error ({status_code}) on attempt 1: Client error" in str(
-        exc_info.value
+    assert (
+        exc_info.value.args[0]
+        == f"The intake answered HTTP {status_code}: Client error"
     )
     assert _batch_requests_count(mocked_responses, request_url) == 1
     mock_sleep.assert_not_called()
@@ -475,8 +479,9 @@ async def test_async_push_events_retries_errors_that_may_not_last(
     assert result == ["001", "002"]
     async_connector.log.assert_called_once_with(
         message="Failed to push events to the intake, retrying: "
-        f"HTTP {status_code}: Try later",
+        f"The intake answered HTTP {status_code}: Try later",
         level="warning",
+        propagate=False,
     )
 
 
@@ -504,6 +509,7 @@ async def test_async_push_events_retries_connection_errors(
     async_connector.log.assert_called_once_with(
         message="Failed to push events to the intake, retrying: ClientConnectionError",
         level="warning",
+        propagate=False,
     )
 
 
@@ -656,6 +662,66 @@ async def test_async_push_events_5xx_raises_exception(
             await async_connector.push_data_to_intakes(events)
 
     # Verify error message contains status code
-    assert "Chunk 0 error (503) on attempt 1: Service unavailable" in str(
-        exc_info.value
+    assert exc_info.value.args[0] == "The intake answered HTTP 503: Service unavailable"
+
+
+@pytest.mark.asyncio
+async def test_async_run_does_not_report_errors_of_the_intake_to_sentry(
+    async_connector: DummyAsyncConnector,
+):
+    async def next_run():
+        async_connector.stop()
+        raise IntakePushError(
+            "The intake answered HTTP 422: INVALID_INTAKE_KEY",
+            status_code=422,
+            body="body",
+        )
+
+    async_connector.async_next_run = next_run
+    async_connector._log_intake = Mock()
+
+    await async_connector.async_run()
+
+    async_connector.log_exception.assert_not_called()
+    async_connector._log_intake.assert_called_once_with(
+        "Failed to forward events: The intake answered HTTP 422: INVALID_INTAKE_KEY",
+        level="error",
+        details="response: body",
     )
+
+
+@pytest.mark.asyncio
+async def test_async_run_reports_other_errors_to_sentry(
+    async_connector: DummyAsyncConnector,
+):
+    error = ValueError("bug")
+
+    async def next_run():
+        async_connector.stop()
+        raise error
+
+    async_connector.async_next_run = next_run
+
+    await async_connector.async_run()
+
+    async_connector.log_exception.assert_called_once_with(
+        error, message="Error while running connector DummyAsyncConnector"
+    )
+
+
+@pytest.mark.asyncio
+async def test_async_next_run_counts_the_forwarded_events_when_a_next_push_fails(
+    async_connector: DummyAsyncConnector, faker: Faker
+):
+    async_connector.set_events([[faker.uuid4()], [faker.uuid4()]])
+    async_connector.put_forwarded_events = Mock()
+    request_url = urljoin(async_connector.configuration.intake_server, "batch")
+
+    with aioresponses() as mocked_responses:
+        mocked_responses.post(request_url, status=200, payload={"event_ids": ["001"]})
+        mocked_responses.post(request_url, status=400, body="Bad request")
+
+        with pytest.raises(IntakePushError):
+            await async_connector.async_next_run()
+
+    async_connector.put_forwarded_events.assert_called_once_with(intake_key="", count=1)

@@ -1,12 +1,18 @@
+import logging
 from collections.abc import Generator
 from datetime import datetime
 from unittest.mock import Mock, PropertyMock, patch
 
+import orjson
 import pytest
 import requests
 from tenacity import Retrying, stop_after_attempt, wait_none
 
-from sekoia_automation.connector import Connector, DefaultConnectorConfiguration
+from sekoia_automation.connector import (
+    Connector,
+    DefaultConnectorConfiguration,
+    describe_intake_response,
+)
 from sekoia_automation.constants import CHUNK_BYTES_MAX_SIZE, EVENT_BYTES_MAX_SIZE
 from sekoia_automation.exceptions import TriggerConfigurationError
 from sekoia_automation.module import Module
@@ -405,19 +411,23 @@ def test_push_events_422_fails_after_max_retries(test_connector, mocked_trigger_
     assert len(_batch_requests(mocked_trigger_logs)) == 3
     assert mock_sleep.call_count == 2
     test_connector.log.assert_any_call(
-        message="Failed to push events to the intake, retrying: HTTP 422: Not ready",
+        message="Failed to push events to the intake, retrying: "
+        "The intake answered HTTP 422: Not ready",
         level="warning",
+        propagate=False,
     )
     test_connector.log.assert_any_call(
         message="Failed to forward events: The intake answered HTTP 422: Not ready",
         level="error",
+        propagate=False,
     )
     test_connector.log_exception.assert_not_called()
     test_connector.put_undelivered_events.assert_called_once_with(
         intake_key="", reason="422", count=2
     )
-    # The next 422 will not be retried
-    assert test_connector._intake_key_rejected is True
+    # The retry policy stopped before `intake_key_propagation_delay`: the next 422
+    # are still retried
+    assert test_connector._intake_key_rejected is False
 
 
 @pytest.mark.parametrize("status_code", [400, 401, 403, 404, 413])
@@ -439,6 +449,7 @@ def test_push_events_other_4xx_fails_immediately(
         message="Failed to forward events: "
         f"The intake answered HTTP {status_code}: Client error",
         level="error",
+        propagate=False,
     )
     test_connector.put_undelivered_events.assert_called_once_with(
         intake_key="", reason=str(status_code), count=2
@@ -465,8 +476,9 @@ def test_push_events_retries_errors_that_may_not_last(
     assert len(_batch_requests(mocked_trigger_logs)) == 2
     test_connector.log.assert_called_once_with(
         message="Failed to push events to the intake, retrying: "
-        f"HTTP {status_code}: Try later",
+        f"The intake answered HTTP {status_code}: Try later",
         level="warning",
+        propagate=False,
     )
 
 
@@ -486,6 +498,7 @@ def test_push_events_retries_connection_errors(test_connector, mocked_trigger_lo
     test_connector.log.assert_called_once_with(
         message="Failed to push events to the intake, retrying: ConnectionError",
         level="warning",
+        propagate=False,
     )
 
 
@@ -522,6 +535,7 @@ def test_push_events_422_not_retried_after_the_propagation_delay(
         message="The intake rejects the intake key (HTTP 422): the events are "
         "not forwarded and the next rejections will not be retried",
         level="error",
+        propagate=False,
     )
 
 
@@ -546,7 +560,7 @@ def test_push_events_422_not_retried_once_the_intake_key_was_rejected(
     assert test_connector.push_events_to_intakes(EVENTS, sync=True) == ["001", "002"]
     assert test_connector._intake_key_rejected is False
     test_connector.log.assert_any_call(
-        message="The intake accepts the events again", level="info"
+        message="The intake accepts the events again", level="info", propagate=False
     )
 
 
@@ -629,3 +643,104 @@ def test_push_events_5xx_uses_standard_retry(test_connector, mocked_trigger_logs
 
     result = test_connector.push_events_to_intakes(EVENTS)
     assert result == ["001", "002"]
+
+
+def test_push_events_errors_of_the_intake_are_not_reported_to_sentry(
+    test_connector, mocked_trigger_logs
+):
+    """The errors of the intake go to the local logs and to the API, not to Sentry"""
+    url = "https://intake.sekoia.io/batch"
+    mocked_trigger_logs.post(
+        url,
+        [
+            {"status_code": 503, "text": "Try later"},
+            {"status_code": 400, "text": "Bad request"},
+        ],
+    )
+    # Use the real logging chain instead of the mock of the fixture
+    del test_connector.log
+
+    with (
+        patch("sentry_sdk.capture_message") as capture_message,
+        patch("sentry_sdk.capture_exception") as capture_exception,
+        patch.object(test_connector._logger, "log") as local_log,
+    ):
+        result = test_connector.push_events_to_intakes(EVENTS, sync=True)
+
+    assert result == []
+    capture_message.assert_not_called()
+    capture_exception.assert_not_called()
+
+    # The local logs get the details
+    local_log.assert_any_call(
+        logging.WARNING,
+        "Failed to push events to the intake, retrying: "
+        "The intake answered HTTP 503: Try later (Try later)",
+    )
+    local_log.assert_any_call(
+        logging.ERROR,
+        "Failed to forward events: The intake answered HTTP 400: Bad request "
+        "(2 events, response: Bad request)",
+    )
+
+    # The API gets the messages
+    api_logs = [
+        (log["level"], log["message"])
+        for request in mocked_trigger_logs.request_history
+        if request.url == "http://sekoia-playbooks/logs"
+        for log in request.json()["logs"]
+    ]
+    assert api_logs == [
+        (
+            "warning",
+            "Failed to push events to the intake, retrying: "
+            "The intake answered HTTP 503: Try later",
+        ),
+        (
+            "error",
+            "Failed to forward events: The intake answered HTTP 400: Bad request",
+        ),
+    ]
+
+
+INVALID_INTAKE_KEY_RESULT = {
+    "status": 422,
+    "error": {"code": "INVALID_INTAKE_KEY", "message": "Invalid intake key"},
+}
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        # The batch API describes the result of each event
+        (
+            orjson.dumps(
+                {
+                    "event_ids": [],
+                    "errors": True,
+                    "summary": {"total": 3, "success": 0, "error": 3},
+                    "results": [
+                        INVALID_INTAKE_KEY_RESULT,
+                        INVALID_INTAKE_KEY_RESULT,
+                        {
+                            "status": 413,
+                            "error": {"code": "MESSAGE_TOO_LARGE", "message": "Big"},
+                        },
+                    ],
+                }
+            ).decode(),
+            "INVALID_INTAKE_KEY, MESSAGE_TOO_LARGE",
+        ),
+        # The other errors carry a detail
+        (
+            '{"detail": "No intake key found in headers"}',
+            "No intake key found in headers",
+        ),
+        # Otherwise, the beginning of the body
+        ('{"results": []}', '{"results": []}'),
+        ("Bad gateway", "Bad gateway"),
+        ("x" * 1000, "x" * 500),
+    ],
+)
+def test_describe_intake_response(text, expected):
+    assert describe_intake_response(text) == expected

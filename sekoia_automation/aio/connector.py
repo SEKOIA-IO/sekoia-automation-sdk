@@ -9,15 +9,19 @@ from datetime import UTC, datetime
 from pathlib import Path
 from posixpath import join as urljoin
 
-from aiohttp import ClientSession
+import orjson
+from aiohttp import ClientError, ClientSession
 from aiolimiter import AsyncLimiter
+from tenacity import AsyncRetrying
 
 from sekoia_automation.aio.helpers import get_or_create_event_loop, limit_concurrency
 from sekoia_automation.connector import (
+    INTAKE_RESPONSE_LOG_SIZE,
     Connector,
     DefaultConnectorConfiguration,
     EventType,
 )
+from sekoia_automation.exceptions import IntakePushError
 from sekoia_automation.module import Module
 
 
@@ -75,6 +79,76 @@ class AsyncConnector(Connector, ABC):
         async with self.get_rate_limiter():
             yield self._session
 
+    def _async_retry(self) -> AsyncRetrying:
+        """
+        The retry policy of `_retry`, sleeping without blocking the event loop
+
+        Returns:
+            AsyncRetrying:
+        """
+        retrying = self._retry()
+        return AsyncRetrying(
+            stop=retrying.stop,
+            wait=retrying.wait,
+            retry=retrying.retry,
+            before=retrying.before,
+            after=retrying.after,
+            before_sleep=retrying.before_sleep,
+            reraise=retrying.reraise,
+            retry_error_cls=retrying.retry_error_cls,
+            retry_error_callback=retrying.retry_error_callback,
+        )
+
+    async def _async_post_chunk(
+        self,
+        session: ClientSession,
+        url: str,
+        chunk_index: int,
+        request_body: dict,
+    ) -> str:
+        """
+        Post a chunk of events to the intake, retrying the errors that may not last
+
+        Returns:
+            str: The body of the successful response of the intake
+
+        Raises:
+            IntakePushError: The intake answered a definitive error, or kept
+                answering an error that may not last
+            aiohttp.ClientError | TimeoutError: The intake could not be reached
+        """
+        started_at = time.monotonic()
+        async for attempt in self._async_retry():
+            with attempt:
+                try:
+                    async with session.post(
+                        url,
+                        headers={"User-Agent": self._connector_user_agent},
+                        json=request_body,
+                    ) as response:
+                        status, text = response.status, await response.text()
+                except (ClientError, TimeoutError) as ex:
+                    self._log_failed_attempt(type(ex).__name__)
+                    raise
+
+                if status >= 300:
+                    body = text[:INTAKE_RESPONSE_LOG_SIZE]
+                    error = IntakePushError(
+                        f"Chunk {chunk_index} error ({status}) "
+                        f"on attempt {attempt.retry_state.attempt_number}: {body}",
+                        status_code=status,
+                        body=body,
+                    )
+                    if self._is_retryable_status(status, started_at):
+                        self._log_failed_attempt(f"HTTP {status}: {body}")
+                        raise error
+
+        # A definitive error ends the attempts without raising, to not be retried
+        if status >= 300:
+            raise error
+
+        return text
+
     async def _async_send_chunk(
         self, session: ClientSession, url: str, chunk_index: int, chunk: list[str]
     ) -> list[str]:
@@ -88,37 +162,27 @@ class AsyncConnector(Connector, ABC):
             chunk: list[str]
 
         Returns:
-            list[str]
+            list[str]: The ids of the events the intake accepted
+
+        Raises:
+            IntakePushError: The intake did not accept the events
         """
         request_body = {
             "intake_key": self.configuration.intake_key,
             "jsons": chunk,
         }
 
-        events_ids = []
+        try:
+            text = await self._async_post_chunk(session, url, chunk_index, request_body)
+            events_ids: list[str] = orjson.loads(text).get("event_ids", [])
+        except IntakePushError as ex:
+            self._on_push_failed(len(chunk), ex.status_code)
+            raise
+        except Exception:
+            self._on_push_failed(len(chunk), None)
+            raise
 
-        for attempt in self._retry():
-            with attempt:
-                async with session.post(
-                    url,
-                    headers={"User-Agent": self._connector_user_agent},
-                    json=request_body,
-                ) as response:
-                    if response.status >= 300:
-                        error = await response.text()
-                        error_message = (
-                            f"Chunk {chunk_index} error ({response.status}) "
-                            f"on attempt {attempt.retry_state.attempt_number}: {error}"
-                        )
-                        exception = RuntimeError(error_message)
-
-                        self.log_exception(exception)
-
-                        raise exception
-
-                    result = await response.json()
-                    events_ids.extend(result.get("event_ids", []))
-
+        self._on_push_accepted()
         return events_ids
 
     @property
@@ -167,6 +231,7 @@ class AsyncConnector(Connector, ABC):
 
         result_last_event_date: datetime | None = None
         total_number_of_events = 0
+        total_number_of_forwarded_events = 0
         async for data in self.async_iterate():  # type: ignore
             events, last_event_date = data
             if last_event_date:  # pragma: no cover
@@ -178,7 +243,9 @@ class AsyncConnector(Connector, ABC):
 
             if events:
                 total_number_of_events += len(events)
-                await self.push_data_to_intakes(events)
+                total_number_of_forwarded_events += len(
+                    await self.push_data_to_intakes(events)
+                )
 
         processing_end = time.time()
         processing_time = processing_end - processing_start
@@ -189,9 +256,10 @@ class AsyncConnector(Connector, ABC):
             duration=processing_time,
         )
 
-        # Metric about processing count
+        # Metric about processing count: the events the intake accepted
         self.put_forwarded_events(
-            intake_key=self.configuration.intake_key, count=total_number_of_events
+            intake_key=self.configuration.intake_key,
+            count=total_number_of_forwarded_events,
         )
 
         # Metric about events lag

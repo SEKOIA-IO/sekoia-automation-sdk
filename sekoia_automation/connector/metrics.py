@@ -9,6 +9,7 @@ class MetricsMixin:
     _forwarded_events: Counter | None = None
     _forward_events_duration: Histogram | None = None
     _discarded_events: Counter | None = None
+    _undelivered_events: Counter | None = None
     _events_lag: Gauge | None = None
 
     @cached_property
@@ -75,6 +76,27 @@ class MetricsMixin:
         return self._discarded_events
 
     @cached_property
+    def undelivered_events_counter(self) -> Counter | None:
+        """
+        Get the counter of the events the intake did not accept.
+
+        Returns:
+            Counter | None:
+        """
+        if self._undelivered_events is None:
+            try:
+                self._undelivered_events = Counter(
+                    name="undelivered_events",
+                    documentation="Number of events the intake did not accept",
+                    namespace=self._prometheus_namespace,
+                    labelnames=["intake_key", "reason"],
+                )
+            except Exception:
+                return None
+
+        return self._undelivered_events
+
+    @cached_property
     def events_lag(self) -> Gauge | None:
         """
         Get events lag gauge.
@@ -116,6 +138,20 @@ class MetricsMixin:
         """
         if self.discarded_events_counter:
             self.discarded_events_counter.labels(intake_key=intake_key).inc(count)
+
+    def put_undelivered_events(self, intake_key: str, reason: str, count: int) -> None:
+        """
+        Put the events the intake did not accept.
+
+        Args:
+            intake_key: str
+            reason: str: The HTTP status of the intake, or `error` without one
+            count: int
+        """
+        if self.undelivered_events_counter:
+            self.undelivered_events_counter.labels(
+                intake_key=intake_key, reason=reason
+            ).inc(count)
 
     def put_forwarded_events(self, intake_key: str, count: int) -> None:
         """

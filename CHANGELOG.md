@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are deleted. Where Symphony has no HWL runtime to validate them, or does not
   support HWL documents, the documents are left as they are, with a warning, and
   the rest of the module is still synchronized.
+- Connectors count the events the intake did not accept in the
+  `undelivered_events` metric, labelled with the HTTP status of the intake.
 
 ### Changed
 
@@ -24,7 +26,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `hwl/actions/get_track.yml`). `sync-library` fails on a module that still has
   HWL actions at its root, or on any other file or symbolic link in `hwl`.
 
-## 1.29.1 - 2026-12-07
+### Fixed
+
+- Connectors no longer retry for one hour a push of events the intake rejects
+  for good: only the connection errors, timeouts, 408, 429 and 5xx are retried,
+  and the other HTTP errors end the push at once, with the response of the
+  intake in the logs. A 422 is retried for 10 minutes, the time the intake takes
+  to know the key of a new intake; once the key was rejected that long, the next
+  422 are no longer retried until the intake accepts events again
+- Async connectors wait between two attempts without blocking the event loop
+- Connectors log each failed attempt to push events, instead of only the last
+  one after one hour
+- The `forwarded_events` metric counts the events the intake accepted, instead
+  of every event collected
+
 
 ### Changed
 

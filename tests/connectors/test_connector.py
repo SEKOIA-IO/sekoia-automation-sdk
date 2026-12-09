@@ -3,6 +3,7 @@ from datetime import datetime
 from unittest.mock import Mock, PropertyMock, patch
 
 import pytest
+import requests
 from tenacity import Retrying, stop_after_attempt, wait_none
 
 from sekoia_automation.connector import Connector, DefaultConnectorConfiguration
@@ -13,6 +14,15 @@ from sekoia_automation.trigger import Trigger
 from tests.utils import match_events
 
 EVENTS = ["foo", "bar"]
+
+
+def _batch_requests(requests_mocker) -> list:
+    """The requests sent to the batch API of the intake"""
+    return [
+        request
+        for request in requests_mocker.request_history
+        if request.url == "https://intake.sekoia.io/batch"
+    ]
 
 
 @pytest.fixture(autouse=True)
@@ -382,49 +392,223 @@ def test_push_events_422_retries_and_succeeds_third_attempt(
 
 
 def test_push_events_422_fails_after_max_retries(test_connector, mocked_trigger_logs):
-    """Test HTTP 422 fails after 3 retries exhausted."""
+    """Test HTTP 422 fails once the retry policy stops."""
     url = "https://intake.sekoia.io/batch"
-    # Return 422 for all 4 attempts (initial + 3 retries)
+    mocked_trigger_logs.post(url, status_code=422, text="Not ready")
+    test_connector.put_undelivered_events = Mock()
+
+    with patch("time.sleep") as mock_sleep:
+        result = test_connector.push_events_to_intakes(EVENTS, sync=True)
+
+    # The retry policy of the fixture stops after 3 attempts
+    assert result == []
+    assert len(_batch_requests(mocked_trigger_logs)) == 3
+    assert mock_sleep.call_count == 2
+    test_connector.log.assert_any_call(
+        message="Failed to push events to the intake, retrying: HTTP 422: Not ready",
+        level="warning",
+    )
+    test_connector.log.assert_any_call(
+        message="Failed to forward events: The intake answered HTTP 422: Not ready",
+        level="error",
+    )
+    test_connector.log_exception.assert_not_called()
+    test_connector.put_undelivered_events.assert_called_once_with(
+        intake_key="", reason="422", count=2
+    )
+    # The next 422 will not be retried
+    assert test_connector._intake_key_rejected is True
+
+
+@pytest.mark.parametrize("status_code", [400, 401, 403, 404, 413])
+def test_push_events_other_4xx_fails_immediately(
+    test_connector, mocked_trigger_logs, status_code
+):
+    """Test other 4xx errors (not 422) fail immediately without retry."""
+    url = "https://intake.sekoia.io/batch"
+    mocked_trigger_logs.post(url, status_code=status_code, text="Client error")
+    test_connector.put_undelivered_events = Mock()
+
+    with patch("time.sleep") as mock_sleep:
+        result = test_connector.push_events_to_intakes(EVENTS, sync=True)
+
+    assert result == []
+    assert len(_batch_requests(mocked_trigger_logs)) == 1
+    mock_sleep.assert_not_called()
+    test_connector.log.assert_called_once_with(
+        message="Failed to forward events: "
+        f"The intake answered HTTP {status_code}: Client error",
+        level="error",
+    )
+    test_connector.put_undelivered_events.assert_called_once_with(
+        intake_key="", reason=str(status_code), count=2
+    )
+    assert test_connector._intake_key_rejected is False
+
+
+@pytest.mark.parametrize("status_code", [408, 429, 500, 502, 503, 504])
+def test_push_events_retries_errors_that_may_not_last(
+    test_connector, mocked_trigger_logs, status_code
+):
+    url = "https://intake.sekoia.io/batch"
     mocked_trigger_logs.post(
         url,
         [
-            {"status_code": 422, "text": "Not ready"},
-            {"status_code": 422, "text": "Not ready"},
-            {"status_code": 422, "text": "Not ready"},
-            {"status_code": 422, "text": "Not ready"},
+            {"status_code": status_code, "text": "Try later"},
+            {"json": {"event_ids": ["001", "002"]}, "status_code": 200},
         ],
     )
 
-    with patch("time.sleep") as mock_sleep:
-        result = test_connector.push_events_to_intakes(EVENTS)
+    result = test_connector.push_events_to_intakes(EVENTS, sync=True)
 
-    # Should return empty list after all retries fail
-    assert result == []
-    # Verify exponential backoff: 0s, 0s, 0s because of wait_none
-    assert mock_sleep.call_count == 2
-    assert mock_sleep.call_args_list[0][0][0] == 0.0
-    assert mock_sleep.call_args_list[1][0][0] == 0.0
-
-    test_connector.log_exception.assert_called_once()
+    assert result == ["001", "002"]
+    assert len(_batch_requests(mocked_trigger_logs)) == 2
+    test_connector.log.assert_called_once_with(
+        message="Failed to push events to the intake, retrying: "
+        f"HTTP {status_code}: Try later",
+        level="warning",
+    )
 
 
-def test_push_events_other_4xx_fails_immediately(test_connector, mocked_trigger_logs):
-    """Test other 4xx errors (not 422) fail immediately without retry."""
+def test_push_events_retries_connection_errors(test_connector, mocked_trigger_logs):
     url = "https://intake.sekoia.io/batch"
-    # Test various 4xx errors
-    for status_code in [400, 401, 403, 404, 429]:
-        test_connector.log.reset_mock()
-        test_connector.log_exception.reset_mock()
-        mocked_trigger_logs.post(url, status_code=status_code, text="Client error")
+    mocked_trigger_logs.post(
+        url,
+        [
+            {"exc": requests.ConnectionError("Connection refused")},
+            {"json": {"event_ids": ["001", "002"]}, "status_code": 200},
+        ],
+    )
 
-        with patch("time.sleep") as mock_sleep:
-            result = test_connector.push_events_to_intakes(EVENTS)
+    result = test_connector.push_events_to_intakes(EVENTS, sync=True)
 
-        # Should fail immediately, no retries
-        assert result == []
-        mock_sleep.call_count = 2
-        # Error should be logged
-        test_connector.log_exception.assert_called_once()
+    assert result == ["001", "002"]
+    test_connector.log.assert_called_once_with(
+        message="Failed to push events to the intake, retrying: ConnectionError",
+        level="warning",
+    )
+
+
+def test_push_events_connection_errors_fail_once_retries_stop(
+    test_connector, mocked_trigger_logs
+):
+    url = "https://intake.sekoia.io/batch"
+    mocked_trigger_logs.post(url, exc=requests.ConnectionError("Connection refused"))
+    test_connector.put_undelivered_events = Mock()
+
+    result = test_connector.push_events_to_intakes(EVENTS, sync=True)
+
+    assert result == []
+    assert len(_batch_requests(mocked_trigger_logs)) == 3
+    test_connector.log_exception.assert_called_once()
+    test_connector.put_undelivered_events.assert_called_once_with(
+        intake_key="", reason="error", count=2
+    )
+
+
+def test_push_events_422_not_retried_after_the_propagation_delay(
+    test_connector, mocked_trigger_logs
+):
+    url = "https://intake.sekoia.io/batch"
+    mocked_trigger_logs.post(url, status_code=422, text="INVALID_INTAKE_KEY")
+    test_connector.intake_key_propagation_delay = 0
+
+    result = test_connector.push_events_to_intakes(EVENTS, sync=True)
+
+    assert result == []
+    assert len(_batch_requests(mocked_trigger_logs)) == 1
+    assert test_connector._intake_key_rejected is True
+    test_connector.log.assert_any_call(
+        message="The intake rejects the intake key (HTTP 422): the events are "
+        "not forwarded and the next rejections will not be retried",
+        level="error",
+    )
+
+
+def test_push_events_422_not_retried_once_the_intake_key_was_rejected(
+    test_connector, mocked_trigger_logs
+):
+    url = "https://intake.sekoia.io/batch"
+    mocked_trigger_logs.post(
+        url,
+        [
+            {"status_code": 422, "text": "INVALID_INTAKE_KEY"},
+            {"json": {"event_ids": ["001", "002"]}, "status_code": 200},
+        ],
+    )
+    test_connector._intake_key_rejected = True
+
+    # The 422 is not retried
+    assert test_connector.push_events_to_intakes(EVENTS, sync=True) == []
+    assert len(_batch_requests(mocked_trigger_logs)) == 1
+
+    # Once the intake accepts events again, the next 422 are retried again
+    assert test_connector.push_events_to_intakes(EVENTS, sync=True) == ["001", "002"]
+    assert test_connector._intake_key_rejected is False
+    test_connector.log.assert_any_call(
+        message="The intake accepts the events again", level="info"
+    )
+
+
+@pytest.mark.parametrize(
+    "status_code,expected_attempts,expected_blocking",
+    [
+        # Definitive error: a single attempt
+        (400, 1, 0),
+        # The key of a new intake: retried for `intake_key_propagation_delay`.
+        # Attempts at 0, 1, 3, 7, 15 s, then every 10 s: the one at 605 s ends
+        (422, 64, 605),
+        # Errors that may not last: retried for one hour
+        (503, 364, 3605),
+    ],
+)
+def test_push_events_with_the_default_retry_policy(
+    test_connector,
+    mocked_trigger_logs,
+    status_code,
+    expected_attempts,
+    expected_blocking,
+):
+    """Count the attempts of the default retry policy with a simulated clock"""
+    url = "https://intake.sekoia.io/batch"
+    mocked_trigger_logs.post(url, status_code=status_code, text="error")
+    # Use the retry policy of the connector instead of the one of the fixture
+    del test_connector._retry
+
+    clock = [0.0]
+
+    def sleep(seconds: float) -> None:
+        clock[0] += seconds
+
+    with (
+        patch("tenacity.nap.time.sleep", side_effect=sleep),
+        patch("time.monotonic", side_effect=lambda: clock[0]),
+    ):
+        result = test_connector.push_events_to_intakes(EVENTS, sync=True)
+
+    assert result == []
+    assert len(_batch_requests(mocked_trigger_logs)) == expected_attempts
+    assert clock[0] == expected_blocking
+
+
+def test_connector_next_run_counts_the_events_the_intake_accepted(
+    faker, test_connector, requests_mock
+):
+    requests_mock.post(
+        "https://intake.sekoia.io/batch",
+        [
+            {"json": {"event_ids": ["001", "002"]}},
+            {"status_code": 400, "text": "Bad request"},
+        ],
+    )
+    test_connector.set_events(
+        [[faker.word(), faker.word()], [faker.word(), faker.word(), faker.word()]]
+    )
+    test_connector.put_forwarded_events = Mock()
+
+    test_connector.next_run()
+
+    test_connector.put_forwarded_events.assert_called_once_with(intake_key="", count=2)
 
 
 def test_push_events_5xx_uses_standard_retry(test_connector, mocked_trigger_logs):

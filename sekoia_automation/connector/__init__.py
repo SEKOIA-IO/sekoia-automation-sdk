@@ -10,7 +10,7 @@ from functools import cached_property
 from os.path import join as urljoin
 from typing import Any, TypeAlias
 
-import orjson
+import meteorjson
 import requests
 import sentry_sdk
 from pydantic import BaseModel
@@ -256,7 +256,7 @@ class Connector(Trigger, MetricsMixin, ABC):
 
         event_path = work_dir.joinpath("event.json")
         with event_path.open("w") as fp:
-            fp.write(orjson.dumps(records).decode("utf-8"))
+            fp.write(meteorjson.dumps(records).decode("utf-8"))
 
         # Send Event
         directory = str(work_dir.relative_to(self.data_path))
@@ -292,7 +292,7 @@ class Connector(Trigger, MetricsMixin, ABC):
                 result_event = event.model_dump_json()
 
             elif isinstance(event, dict):
-                result_event = orjson.dumps(event).decode("utf-8")
+                result_event = meteorjson.dumps(event).decode("utf-8")
 
             event_len = len(result_event)
 

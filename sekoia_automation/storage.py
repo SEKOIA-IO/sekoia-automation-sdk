@@ -6,7 +6,7 @@ from pathlib import Path
 from weakref import WeakValueDictionary
 
 import boto3
-import orjson
+import meteorjson
 from botocore.config import Config
 from loguru import logger
 from s3path import S3Path, register_configuration_parameter
@@ -218,7 +218,7 @@ class PersistentJSON:
             if self._filepath.is_file():
                 with self._filepath.open("rb") as fd:
                     try:
-                        self._data = orjson.loads(fd.read())
+                        self._data = meteorjson.loads(fd.read())
                     except JSONDecodeError:
                         logger.warning(
                             "Invalid JSON content in {filepath}, starting empty",
@@ -237,7 +237,7 @@ class PersistentJSON:
     def dump(self):
         with self._state.lock:
             with self._filepath.open("wb") as out:
-                data = orjson.dumps(self._data)
+                data = meteorjson.dumps(self._data)
                 for chunk in chunks(data, UPLOAD_CHUNK_SIZE):
                     out.write(chunk)
 
@@ -313,7 +313,7 @@ def write(
     if isinstance(content, str):
         data = content.encode("utf-8")
     else:
-        data = orjson.dumps(content)
+        data = meteorjson.dumps(content)
     with filepath.open("wb") as out:
         for chunk in chunks(data, UPLOAD_CHUNK_SIZE):
             out.write(chunk)

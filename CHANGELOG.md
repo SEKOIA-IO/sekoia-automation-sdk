@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Replace `orjson`, which has unpatched critical vulnerabilities, with
+  `meteorjson[orjson]`, the Trail of Bits fork that keeps the orjson API and
+  adds the security fixes. The `orjson` extra installs a shim, so packages that
+  import `orjson` use `meteorjson` too.
 - HWL actions move from `action_*.yml` files at the root of a module to
   `hwl/actions/<name>.yml`, where `<name>` is made of lowercase letters, digits
   and underscores. Their Docker parameters are their path in the module (e.g.

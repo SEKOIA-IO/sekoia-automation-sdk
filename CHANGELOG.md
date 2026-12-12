@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## 1.30.0 - 2026-12-12
+
 ### Added
 
 - `sync-library` synchronizes the HWL documents of a module: the YAML files of

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## 1.30.1 - 2026-12-14
+
 ### Changed
 
 - `get_configuration()` detects Fission itself (with `Settings().fission_enabled`)

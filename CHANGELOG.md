@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Changed
+
+- `get_configuration()` detects Fission itself (with `Settings().fission_enabled`)
+  and no longer takes a `fission_mode` argument.
+
+### Fixed
+
+- On Fission, the actions read and write their files on the S3 storage given in
+  the request instead of the local disk of the pod.
+
 ## 1.30.0 - 2026-12-12
 
 ### Added

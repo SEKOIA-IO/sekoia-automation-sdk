@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Changed
+
+- `PersistentJSON` writes its file on leaving the context manager only when the
+  data changed, instead of on every use, including read-only ones.
+- Files of up to 50 MB written to S3 by `PersistentJSON`, `write`,
+  `Action.json_result` and connectors' events are sent with a single PutObject
+  request instead of a multipart upload of three requests.
+
+## 1.30.1 - 2026-12-14
+
+### Changed
+
+- `get_configuration()` detects Fission itself (with `Settings().fission_enabled`)
+  and no longer takes a `fission_mode` argument.
+
+### Fixed
+
+- On Fission, the actions read and write their files on the S3 storage given in
+  the request instead of the local disk of the pod.
+
+## 1.30.0 - 2026-12-12
+
 ### Added
 
 - `sync-library` synchronizes the HWL documents of a module: the YAML files of
@@ -18,16 +40,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Replace `orjson`, which has unpatched critical vulnerabilities, with
+  `meteorjson[orjson]`, the Trail of Bits fork that keeps the orjson API and
+  adds the security fixes. The `orjson` extra installs a shim, so packages that
+  import `orjson` use `meteorjson` too.
 - HWL actions move from `action_*.yml` files at the root of a module to
   `hwl/actions/<name>.yml`, where `<name>` is made of lowercase letters, digits
   and underscores. Their Docker parameters are their path in the module (e.g.
   `hwl/actions/get_track.yml`). `sync-library` fails on a module that still has
   HWL actions at its root, or on any other file or symbolic link in `hwl`.
-- `PersistentJSON` writes its file on leaving the context manager only when the
-  data changed, instead of on every use, including read-only ones.
-- Files of up to 50 MB written to S3 by `PersistentJSON`, `write`,
-  `Action.json_result` and connectors' events are sent with a single PutObject
-  request instead of a multipart upload of three requests.
 
 ## 1.29.1 - 2026-12-07
 

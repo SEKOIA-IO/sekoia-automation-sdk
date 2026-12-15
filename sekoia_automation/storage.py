@@ -7,7 +7,7 @@ from pathlib import Path
 from weakref import WeakValueDictionary
 
 import boto3
-import orjson
+import meteorjson
 from botocore.config import Config
 from loguru import logger
 from s3path import S3Path, configuration_map, register_configuration_parameter
@@ -33,12 +33,12 @@ SINGLE_PUT_MAX_SIZE = UPLOAD_CHUNK_SIZE
     retry_error_callback=capture_retry_error,
 )
 def get_s3_data_path(configuration: Configuration | None = None) -> Path:
-    ca_path, cert_path, key_path = _get_tls_client_credentials()
+    configuration = configuration or get_configuration()
+
+    ca_path, cert_path, key_path = _get_tls_client_credentials(configuration)
     config = Config()
     if cert_path and key_path:
         config = Config(client_cert=(cert_path, key_path))
-
-    configuration = configuration or get_configuration()
     bucket_name = configuration.load("aws_bucket_name")
 
     boto3.setup_default_session(
@@ -148,7 +148,7 @@ def get_data_path(configuration: Configuration | None = None) -> Path:
     if file_backend is None or file_backend.upper() != "S3":
         path = get_local_data_path()
     else:
-        path = get_s3_data_path()
+        path = get_s3_data_path(configuration)
 
     if sub_folder := configuration.load("sub_folder", non_exist_ok=True):
         path = path / sub_folder
@@ -255,8 +255,8 @@ class PersistentJSON:
             if self._filepath.is_file():
                 with self._filepath.open("rb") as fd:
                     try:
-                        self._data = orjson.loads(fd.read())
-                        self._state.persisted = _digest(orjson.dumps(self._data))
+                        self._data = meteorjson.loads(fd.read())
+                        self._state.persisted = _digest(meteorjson.dumps(self._data))
                     except JSONDecodeError:
                         # Leave persisted unset so the next exit rewrites the file
                         logger.warning(
@@ -275,7 +275,7 @@ class PersistentJSON:
     )
     def dump(self):
         with self._state.lock:
-            data = orjson.dumps(self._data)
+            data = meteorjson.dumps(self._data)
             write_bytes(self._filepath, data)
             self._state.persisted = _digest(data)
 
@@ -291,7 +291,7 @@ class PersistentJSON:
 
     def __exit__(self, _, __, ___):
         try:
-            if _digest(orjson.dumps(self._data)) != self._state.persisted:
+            if _digest(meteorjson.dumps(self._data)) != self._state.persisted:
                 self.dump()
         finally:
             self._state.lock.release()
@@ -352,7 +352,7 @@ def write(
     if isinstance(content, str):
         data = content.encode("utf-8")
     else:
-        data = orjson.dumps(content)
+        data = meteorjson.dumps(content)
     write_bytes(filepath, data)
 
     return filepath.relative_to(data_path)

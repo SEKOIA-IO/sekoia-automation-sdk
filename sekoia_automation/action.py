@@ -9,7 +9,7 @@ from traceback import format_exc
 from typing import Any
 from uuid import uuid4
 
-import orjson
+import meteorjson
 import requests
 import sentry_sdk
 from aiohttp import BasicAuth
@@ -169,7 +169,7 @@ class Action(ModuleItem):
                 raise MissingActionArgumentFileError(filepath)
 
             with filepath.open("r") as f:
-                return orjson.loads(f.read().encode("utf-8"))
+                return meteorjson.loads(f.read().encode("utf-8"))
         else:
             if required:
                 raise MissingActionArgumentError(name)
@@ -184,7 +184,7 @@ class Action(ModuleItem):
         if self._result_as_file:
             filename = f"{name}-{uuid4()}.json"
 
-            write_bytes(self.data_path / filename, orjson.dumps(value))
+            write_bytes(self.data_path / filename, meteorjson.dumps(value))
 
             return {f"{name}_path": filename}
         else:
@@ -212,7 +212,7 @@ class Action(ModuleItem):
             # Make sure results are valid
             if isinstance(self._results, dict):
                 try:
-                    orjson.dumps(self._results)
+                    meteorjson.dumps(self._results)
                     return
                 except Exception:
                     sentry_sdk.capture_exception()
@@ -222,7 +222,7 @@ class Action(ModuleItem):
                 for result in self._results:
                     if isinstance(result, dict):
                         try:
-                            orjson.dumps(result)
+                            meteorjson.dumps(result)
                         except Exception:
                             sentry_sdk.capture_exception()
                 return

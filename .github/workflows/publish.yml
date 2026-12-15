@@ -1,36 +1,142 @@
-name: Publish Python 🐍 distributions 📦 to PyPI
+name: Release
+
+# On every push to `main` (i.e. every merged pull request), publishes the
+# version declared in `pyproject.toml` unless its `v<version>` tag already
+# exists: uploads the package to PyPI, then creates the tag and the GitHub
+# release, using the version's entry in `CHANGELOG.md` as release notes.
+#
+# Pull requests that change the package must bump the version (see
+# `version.yml`); merging other pull requests releases nothing.
+#
+# The file name and the `pypi` environment are those of the PyPI trusted
+# publisher: do not change them without updating it.
+
 on:
-  release:
-    types: [published]
+  push:
+    branches:
+      - main
+  # To retry a release from `main`, e.g. after a failure
+  workflow_dispatch:
 
 permissions: {}
 
 jobs:
-  build-n-publish:
-    environment:
-      name: pypi
-    permissions:
-      contents: read  # for actions/checkout to fetch code
-      id-token: write
-    name: Build and publish Python 🐍 distributions 📦 to PyPI and TestPyPI
+  prepare:
+    name: Check whether the version is released
     runs-on: ubuntu-latest
+    permissions:
+      contents: read  # for actions/checkout to fetch code, and to look up tags
+    outputs:
+      release: ${{ steps.tag.outputs.release }}
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read version from pyproject.toml
+        id: version
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          # PEP 440 pre-releases (a, b, rc) and dev releases
+          if [[ "$version" =~ (a|b|rc|\.dev)[0-9]*$ ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check whether the tag already exists
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" > /dev/null 2>&1; then
+            echo "::notice::$TAG is already released, nothing to do."
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  release:
+    name: Publish to PyPI and create the GitHub release
+    needs: prepare
+    if: needs.prepare.outputs.release == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/sekoia-automation-sdk/${{ needs.prepare.outputs.version }}/
+    concurrency:
+      group: release-${{ needs.prepare.outputs.tag }}
+      cancel-in-progress: false
+    permissions:
+      contents: write  # to create the tag and the GitHub release
+      id-token: write  # for PyPI trusted publishing
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Before publishing anything, so that a release never lacks its notes
+      - name: Extract release notes from CHANGELOG.md
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          # Keep everything between `## <version> - <date>` and the next `## ` header
+          awk -v version="$VERSION" '
+            /^## / { if (found) exit; if ($2 == version) { found = 1; next } }
+            found { print }
+          ' CHANGELOG.md | sed -e '/./,$!d' > "$RUNNER_TEMP/release-notes.md"
+
+          if ! grep -q '[^[:space:]]' "$RUNNER_TEMP/release-notes.md"; then
+            echo "::error::No entry found for version $VERSION in CHANGELOG.md (expected a '## $VERSION - YYYY-MM-DD' section)."
+            exit 1
+          fi
+
+          {
+            echo "## Release notes for $VERSION"
+            echo
+            cat "$RUNNER_TEMP/release-notes.md"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Install Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
 
+      # No cache in a job that publishes: a poisoned cache could alter the package
       - name: Install uv
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
-          enable-cache: true
+          enable-cache: false
           activate-environment: true
 
-      - name: Build and Publish SDK 📦
+      - name: Build SDK 📦
         run: uv build
 
+      # `--check-url` skips the files already on PyPI, so that a failed run can be retried
       - name: Publish SDK 📦 to PyPI
+        run: uv publish --check-url https://pypi.org/simple/
+
+      - name: Create tag and GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
         run: |
-          uv publish
+          args=()
+          if [ "$PRERELEASE" = "true" ]; then
+            args+=(--prerelease)
+          fi
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "$TAG" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
+            "${args[@]}" \
+            dist/*
+          echo "Released $TAG." >> "$GITHUB_STEP_SUMMARY"

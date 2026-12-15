@@ -1,3 +1,4 @@
+import logging
 import time
 import uuid
 from abc import ABC
@@ -20,7 +21,8 @@ from tenacity import Retrying, stop_after_delay, wait_exponential
 from sekoia_automation.configuration.exception import MissingConfigurationError
 from sekoia_automation.connector.metrics import MetricsMixin
 from sekoia_automation.constants import CHUNK_BYTES_MAX_SIZE, EVENT_BYTES_MAX_SIZE
-from sekoia_automation.exceptions import TriggerConfigurationError
+from sekoia_automation.exceptions import IntakePushError, TriggerConfigurationError
+from sekoia_automation.module import LogLevelStr
 from sekoia_automation.trigger import Trigger
 from sekoia_automation.utils import get_annotation_for, get_as_model
 
@@ -29,6 +31,63 @@ from sekoia_automation.utils import get_annotation_for, get_as_model
 # so that we are able to send events directly from connectors
 
 EventType: TypeAlias = dict[str, Any] | str | BaseModel
+
+# HTTP statuses of the intake, besides 5xx, on which a push may succeed later
+RETRYABLE_INTAKE_STATUSES = frozenset({408, 429})
+
+# Number of characters of an intake response kept in the logs
+INTAKE_RESPONSE_LOG_SIZE = 500
+
+
+def describe_intake_response(text: str) -> str:
+    """
+    Describe an error response of the intake in a way that does not depend on the
+    number of events pushed, so that the logs about it are rate limited
+
+    The batch API answers the result of each event: its error codes describe the
+    response (e.g. `INVALID_INTAKE_KEY`). The other errors carry a `detail`.
+
+    Args:
+        text: str: The body of the response
+
+    Returns:
+        str: The error codes, else the detail, else the beginning of the body
+    """
+    try:
+        payload = orjson.loads(text)
+    except orjson.JSONDecodeError:
+        return text[:INTAKE_RESPONSE_LOG_SIZE]
+
+    if isinstance(payload, dict):
+        codes = {
+            result["error"]["code"]
+            for result in payload.get("results") or []
+            if isinstance(result, dict)
+            and isinstance(result.get("error"), dict)
+            and isinstance(result["error"].get("code"), str)
+        }
+        if codes:
+            return ", ".join(sorted(codes))
+
+        if isinstance(detail := payload.get("detail"), str):
+            return detail[:INTAKE_RESPONSE_LOG_SIZE]
+
+    return text[:INTAKE_RESPONSE_LOG_SIZE]
+
+
+def intake_push_error(status: int, text: str) -> IntakePushError:
+    """
+    Build the error of a push the intake answered with an HTTP error
+
+    Args:
+        status: int: The HTTP status of the intake
+        text: str: The body of the response
+    """
+    return IntakePushError(
+        f"The intake answered HTTP {status}: {describe_intake_response(text)}",
+        status_code=status,
+        body=text[:INTAKE_RESPONSE_LOG_SIZE],
+    )
 
 
 class DefaultConnectorConfiguration(BaseModel):
@@ -39,6 +98,11 @@ class DefaultConnectorConfiguration(BaseModel):
 class Connector(Trigger, MetricsMixin, ABC):
     CONNECTOR_CONFIGURATION_FILE_NAME = "connector_configuration"
     seconds_without_events = 3600 * 6
+
+    # The intake answers 422 to the key of an intake created a few minutes ago,
+    # until it refreshes its list of intakes (every 5 minutes). A 422 is retried
+    # for this many seconds before being considered as definitive.
+    intake_key_propagation_delay: float = 600
 
     # Required for Pydantic to correctly type the configuration object
     configuration: DefaultConnectorConfiguration  # type: ignore[override]
@@ -92,6 +156,9 @@ class Connector(Trigger, MetricsMixin, ABC):
         executor_max_worker = kwargs.pop("executor_max_worker", 4)
         super().__init__(*args, **kwargs)
         self._executor = ThreadPoolExecutor(executor_max_worker)
+        # Set once the intake kept answering 422 for `intake_key_propagation_delay`:
+        # the next 422 are not retried, until the intake accepts events again
+        self._intake_key_rejected = False
 
     def stop(self, *args, **kwargs):
         """
@@ -101,11 +168,144 @@ class Connector(Trigger, MetricsMixin, ABC):
         self._executor.shutdown(wait=True)
 
     def _retry(self):
+        """
+        Retry policy of the pushes to the intake that may succeed later
+
+        Only the errors `_is_retryable_status` accepts, and the connection errors,
+        are retried: the other HTTP errors end the push at once.
+        """
         return Retrying(
             stop=stop_after_delay(3600),  # 1 hour without being able to send events
             wait=wait_exponential(multiplier=1, min=1, max=10),
             reraise=True,
         )
+
+    def _is_retryable_status(self, status: int, started_at: float) -> bool:
+        """
+        Tell whether a push the intake answered with an HTTP error may succeed later
+
+        Args:
+            status: int: The HTTP status of the intake
+            started_at: float: The `time.monotonic()` of the first attempt of the push
+
+        Returns:
+            bool:
+        """
+        if status >= 500 or status in RETRYABLE_INTAKE_STATUSES:
+            return True
+
+        # The key of a new intake is unknown to the intake for a few minutes
+        if status == 422 and not self._intake_key_rejected:
+            return time.monotonic() - started_at < self.intake_key_propagation_delay
+
+        return False
+
+    def _log_intake(
+        self, message: str, level: LogLevelStr, details: str | None = None
+    ) -> None:
+        """
+        Log a message about the pushes to the intake, locally and to the API
+
+        The errors of the intake are not reported to Sentry: they are not bugs of the
+        connector, and a push may fail on every attempt for a long time.
+
+        Args:
+            message: str: The message sent to the API. It must not change between
+                attempts or pushes, so that the logs sent to the API are rate limited
+            level: LogLevelStr
+            details: str | None: Details only written to the local logs
+        """
+        self._logger.log(
+            logging.getLevelName(level.upper()),
+            f"{message} ({details})" if details else message,
+        )
+        self.log(message=message, level=level, propagate=False)
+
+    def _log_failed_attempt(self, error: str, details: str | None = None) -> None:
+        """
+        Log an attempt to push events that will be retried
+        """
+        self._log_intake(
+            f"Failed to push events to the intake, retrying: {error}",
+            level="warning",
+            details=details,
+        )
+
+    def _on_intake_key_rejected(self, status: int, started_at: float) -> None:
+        """
+        Stop retrying the 422 once the intake rejected the key for longer than
+        `intake_key_propagation_delay`
+
+        Args:
+            status: int: The HTTP status of the definitive error of a push
+            started_at: float: The `time.monotonic()` of the first attempt of the push
+        """
+        if (
+            status == 422
+            and not self._intake_key_rejected
+            and not self._is_retryable_status(status, started_at)
+        ):
+            self._intake_key_rejected = True
+            self._log_intake(
+                "The intake rejects the intake key (HTTP 422): the events are "
+                "not forwarded and the next rejections will not be retried",
+                level="error",
+            )
+
+    def _on_push_accepted(self) -> None:
+        if self._intake_key_rejected:
+            self._intake_key_rejected = False
+            self._log_intake("The intake accepts the events again", level="info")
+
+    def _on_push_failed(self, nb_events: int, status: int | None) -> None:
+        """
+        Account for events the intake did not accept
+
+        Args:
+            nb_events: int
+            status: int | None: The HTTP status of the intake, None without one
+        """
+        self.put_undelivered_events(
+            intake_key=self.configuration.intake_key,
+            reason=str(status) if status else "error",
+            count=nb_events,
+        )
+
+    def _post_chunk(self, batch_api: str, request_body: dict[str, Any]) -> Response:
+        """
+        Post a chunk of events to the intake, retrying the errors that may not last
+
+        Returns:
+            Response: The response of the intake, successful or definitive error
+
+        Raises:
+            IntakePushError: The intake kept answering an error that may not last
+            requests.RequestException: The intake could not be reached
+        """
+        started_at = time.monotonic()
+        for attempt in self._retry():
+            with attempt:
+                try:
+                    res: Response = self._http_session.post(
+                        batch_api,
+                        json=request_body,
+                        timeout=30,
+                    )
+                except requests.RequestException as ex:
+                    self._log_failed_attempt(type(ex).__name__, details=str(ex))
+                    raise
+
+                if res.status_code >= 400 and self._is_retryable_status(
+                    res.status_code, started_at
+                ):
+                    error = intake_push_error(res.status_code, res.text)
+                    self._log_failed_attempt(error.args[0], details=error.body)
+                    raise error
+
+        if res.status_code >= 400:
+            self._on_intake_key_rejected(res.status_code, started_at)
+
+        return res
 
     @cached_property
     def _http_session(self) -> requests.Session:
@@ -147,19 +347,24 @@ class Connector(Trigger, MetricsMixin, ABC):
                 "jsons": chunk,
             }
 
-            for attempt in self._retry():
-                with attempt:
-                    res: Response = self._http_session.post(
-                        batch_api,
-                        json=request_body,
-                        timeout=30,
-                    )
-                    res.raise_for_status()
+            res = self._post_chunk(batch_api, request_body)
+            if res.status_code >= 400:
+                raise intake_push_error(res.status_code, res.text)
             collect_ids[chunk_index] = res.json().get("event_ids", [])
+        except IntakePushError as ex:
+            self._on_push_failed(len(chunk), ex.status_code)
+            self._log_intake(
+                f"Failed to forward events: {ex.args[0]}",
+                level="error",
+                details=f"{len(chunk)} events, response: {ex.body}",
+            )
         except Exception as ex:
+            self._on_push_failed(len(chunk), None)
             message = f"Failed to forward {len(chunk)} events"
             self.log(message=message, level="error")
             self.log_exception(ex, message=message)
+        else:
+            self._on_push_accepted()
 
     @property
     def frequency(self) -> int:
@@ -349,6 +554,7 @@ class Connector(Trigger, MetricsMixin, ABC):
 
         result_last_event_date: datetime | None = None
         total_number_of_events = 0
+        total_number_of_forwarded_events = 0
         for data in self.iterate():
             events, last_event_date = data
             if last_event_date:
@@ -360,7 +566,9 @@ class Connector(Trigger, MetricsMixin, ABC):
 
             if events:
                 total_number_of_events += len(events)
-                self.push_events_to_intakes(events)
+                total_number_of_forwarded_events += len(
+                    self.push_events_to_intakes(events)
+                )
 
         processing_end = time.time()
         processing_time = processing_end - processing_start
@@ -371,9 +579,10 @@ class Connector(Trigger, MetricsMixin, ABC):
             duration=processing_time,
         )
 
-        # Metric about processing count
+        # Metric about processing count: the events the intake accepted
         self.put_forwarded_events(
-            intake_key=self.configuration.intake_key, count=total_number_of_events
+            intake_key=self.configuration.intake_key,
+            count=total_number_of_forwarded_events,
         )
 
         # Metric about events lag

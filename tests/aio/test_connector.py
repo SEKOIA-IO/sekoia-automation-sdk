@@ -6,12 +6,20 @@ from posixpath import join as urljoin
 from unittest.mock import Mock, patch
 
 import pytest
+from aiohttp import ClientConnectionError
 from aiolimiter import AsyncLimiter
 from aioresponses import aioresponses
 from faker import Faker
-from tenacity import Retrying, stop_after_attempt, wait_none
+from tenacity import Retrying, stop_after_attempt, wait_fixed, wait_none
+from yarl import URL
 
 from sekoia_automation.aio.connector import AsyncConnector
+from sekoia_automation.exceptions import IntakePushError
+
+
+def _batch_requests_count(mocked_responses: aioresponses, url: str) -> int:
+    """The number of requests sent to the batch API of the intake"""
+    return len(mocked_responses.requests.get(("POST", URL(url)), []))
 
 
 class DummyAsyncConnector(AsyncConnector):
@@ -209,15 +217,15 @@ async def test_async_connector_raise_error(
             )
 
         expected_error = (
-            'Chunk 0 error (400) on attempt 1: {"message_error": "custom message"}'
+            'The intake answered HTTP 400: {"message_error": "custom message"}'
         )
 
-        try:
+        with pytest.raises(RuntimeError) as exc_info:
             await async_connector.push_data_to_intakes(events)
 
-        except Exception as e:
-            assert isinstance(e, RuntimeError)
-            assert str(e) == expected_error
+    assert isinstance(exc_info.value, IntakePushError)
+    assert exc_info.value.args[0] == expected_error
+    assert exc_info.value.status_code == 400
 
 
 @pytest.mark.asyncio
@@ -325,7 +333,7 @@ async def test_async_push_events_422_retries_and_succeeds_second_attempt(
     with (
         aioresponses() as mocked_responses,
         patch("sekoia_automation.connector.CHUNK_BYTES_MAX_SIZE", 128),
-        patch("asyncio.sleep") as mock_sleep,
+        patch("asyncio.sleep"),
     ):
         # First attempt: 422
         mocked_responses.post(
@@ -344,7 +352,12 @@ async def test_async_push_events_422_retries_and_succeeds_second_attempt(
         result = await async_connector.push_data_to_intakes(events)
 
     assert result == ["001", "002"]
-    async_connector.log_exception.assert_called_once()
+    async_connector.log.assert_called_once_with(
+        message="Failed to push events to the intake, retrying: "
+        "The intake answered HTTP 422: Not ready",
+        level="warning",
+        propagate=False,
+    )
 
 
 @pytest.mark.asyncio
@@ -358,7 +371,7 @@ async def test_async_push_events_422_retries_and_succeeds_third_attempt(
     with (
         aioresponses() as mocked_responses,
         patch("sekoia_automation.connector.CHUNK_BYTES_MAX_SIZE", 128),
-        patch("asyncio.sleep") as mock_sleep,
+        patch("asyncio.sleep"),
     ):
         # First and second attempts: 422
         mocked_responses.post(request_url, status=422, body="Not ready")
@@ -374,7 +387,8 @@ async def test_async_push_events_422_retries_and_succeeds_third_attempt(
 
     assert result == ["001", "002"]
     # Verify warnings were logged
-    assert async_connector.log_exception.call_count == 2
+    assert async_connector.log.call_count == 2
+    async_connector.log_exception.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -385,57 +399,240 @@ async def test_async_push_events_422_fails_after_max_retries(
     events = [faker.word() for _ in range(2)]
     request_url = urljoin(async_connector.configuration.intake_server, "batch")
 
+    async_connector.put_undelivered_events = Mock()
+
+    with (
+        aioresponses() as mocked_responses,
+        patch("sekoia_automation.connector.CHUNK_BYTES_MAX_SIZE", 128),
+        patch("asyncio.sleep"),
+    ):
+        mocked_responses.post(request_url, status=422, body="Not ready", repeat=True)
+
+        with pytest.raises(RuntimeError) as exc_info:
+            await async_connector.push_data_to_intakes(events)
+
+    # The retry policy of the fixture stops after 5 attempts
+    assert exc_info.value.args[0] == "The intake answered HTTP 422: Not ready"
+    assert _batch_requests_count(mocked_responses, request_url) == 5
+    async_connector.log_exception.assert_not_called()
+    async_connector.put_undelivered_events.assert_called_once_with(
+        intake_key="", reason="422", count=2
+    )
+    # The retry policy stopped before `intake_key_propagation_delay`: the next 422
+    # are still retried
+    assert async_connector._intake_key_rejected is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [400, 401, 403, 404, 413])
+async def test_async_push_events_other_4xx_fails_immediately(
+    async_connector: DummyAsyncConnector, faker: Faker, status_code: int
+):
+    """Test other 4xx errors (not 422) fail immediately without retry."""
+    events = [faker.word() for _ in range(2)]
+    request_url = urljoin(async_connector.configuration.intake_server, "batch")
+    async_connector.put_undelivered_events = Mock()
+
     with (
         aioresponses() as mocked_responses,
         patch("sekoia_automation.connector.CHUNK_BYTES_MAX_SIZE", 128),
         patch("asyncio.sleep") as mock_sleep,
     ):
-        # Return 422 for all 4 attempts (initial + 3 retries)
-        for _ in range(5):
-            mocked_responses.post(request_url, status=422, body="Not ready")
+        mocked_responses.post(
+            request_url, status=status_code, body="Client error", repeat=True
+        )
 
         with pytest.raises(RuntimeError) as exc_info:
             await async_connector.push_data_to_intakes(events)
 
-    # Verify error message
-    assert "Chunk 0 error (422) on attempt 5: Not ready" in str(exc_info.value)
-
-    assert async_connector.log_exception.call_count == 5
+    assert (
+        exc_info.value.args[0]
+        == f"The intake answered HTTP {status_code}: Client error"
+    )
+    assert _batch_requests_count(mocked_responses, request_url) == 1
+    mock_sleep.assert_not_called()
+    async_connector.log.assert_not_called()
+    async_connector.put_undelivered_events.assert_called_once_with(
+        intake_key="", reason=str(status_code), count=2
+    )
 
 
 @pytest.mark.asyncio
-async def test_async_push_events_other_4xx_fails_immediately(
-    async_connector: DummyAsyncConnector, faker: Faker
+@pytest.mark.parametrize("status_code", [408, 429, 500, 502, 503, 504])
+async def test_async_push_events_retries_errors_that_may_not_last(
+    async_connector: DummyAsyncConnector, faker: Faker, status_code: int
 ):
-    """Test other 4xx errors (not 422) fail immediately without retry."""
     events = [faker.word() for _ in range(2)]
     request_url = urljoin(async_connector.configuration.intake_server, "batch")
 
-    # Test various 4xx errors
-    for status_code in [400, 401, 403, 404, 429]:
-        async_connector.log.reset_mock()
-        async_connector.log_exception.reset_mock()
-
-        with (
-            aioresponses() as mocked_responses,
-            patch("sekoia_automation.connector.CHUNK_BYTES_MAX_SIZE", 128),
-            patch("asyncio.sleep") as mock_sleep,
-        ):
-            for _ in range(5):
-                mocked_responses.post(
-                    request_url,
-                    status=status_code,
-                    body="Client error",
-                )
-
-            with pytest.raises(RuntimeError) as exc_info:
-                await async_connector.push_data_to_intakes(events)
-
-        assert f"Chunk 0 error ({status_code}) on attempt 5: Client error" in str(
-            exc_info.value
+    with (
+        aioresponses() as mocked_responses,
+        patch("sekoia_automation.connector.CHUNK_BYTES_MAX_SIZE", 128),
+    ):
+        mocked_responses.post(request_url, status=status_code, body="Try later")
+        mocked_responses.post(
+            request_url, status=200, payload={"event_ids": ["001", "002"]}
         )
 
-        assert async_connector.log_exception.call_count == 5
+        result = await async_connector.push_data_to_intakes(events)
+
+    assert result == ["001", "002"]
+    async_connector.log.assert_called_once_with(
+        message="Failed to push events to the intake, retrying: "
+        f"The intake answered HTTP {status_code}: Try later",
+        level="warning",
+        propagate=False,
+    )
+
+
+@pytest.mark.asyncio
+async def test_async_push_events_retries_connection_errors(
+    async_connector: DummyAsyncConnector, faker: Faker
+):
+    events = [faker.word() for _ in range(2)]
+    request_url = urljoin(async_connector.configuration.intake_server, "batch")
+
+    with (
+        aioresponses() as mocked_responses,
+        patch("sekoia_automation.connector.CHUNK_BYTES_MAX_SIZE", 128),
+    ):
+        mocked_responses.post(
+            request_url, exception=ClientConnectionError("Connection refused")
+        )
+        mocked_responses.post(
+            request_url, status=200, payload={"event_ids": ["001", "002"]}
+        )
+
+        result = await async_connector.push_data_to_intakes(events)
+
+    assert result == ["001", "002"]
+    async_connector.log.assert_called_once_with(
+        message="Failed to push events to the intake, retrying: ClientConnectionError",
+        level="warning",
+        propagate=False,
+    )
+
+
+@pytest.mark.asyncio
+async def test_async_push_events_connection_errors_fail_once_retries_stop(
+    async_connector: DummyAsyncConnector, faker: Faker
+):
+    events = [faker.word() for _ in range(2)]
+    request_url = urljoin(async_connector.configuration.intake_server, "batch")
+    async_connector.put_undelivered_events = Mock()
+
+    with (
+        aioresponses() as mocked_responses,
+        patch("sekoia_automation.connector.CHUNK_BYTES_MAX_SIZE", 128),
+    ):
+        mocked_responses.post(
+            request_url,
+            exception=ClientConnectionError("Connection refused"),
+            repeat=True,
+        )
+
+        with pytest.raises(ClientConnectionError):
+            await async_connector.push_data_to_intakes(events)
+
+    # The retry policy of the fixture stops after 5 attempts
+    assert _batch_requests_count(mocked_responses, request_url) == 5
+    async_connector.put_undelivered_events.assert_called_once_with(
+        intake_key="", reason="error", count=2
+    )
+
+
+@pytest.mark.asyncio
+async def test_async_push_events_sleeps_without_blocking_the_event_loop(
+    async_connector: DummyAsyncConnector, faker: Faker
+):
+    events = [faker.word() for _ in range(2)]
+    request_url = urljoin(async_connector.configuration.intake_server, "batch")
+    async_connector._retry = lambda: Retrying(
+        reraise=True, stop=stop_after_attempt(2), wait=wait_fixed(5)
+    )
+
+    with (
+        aioresponses() as mocked_responses,
+        patch("sekoia_automation.connector.CHUNK_BYTES_MAX_SIZE", 128),
+        patch("asyncio.sleep") as mock_async_sleep,
+        patch("time.sleep") as mock_sleep,
+    ):
+        mocked_responses.post(request_url, status=503, body="Try later")
+        mocked_responses.post(
+            request_url, status=200, payload={"event_ids": ["001", "002"]}
+        )
+
+        result = await async_connector.push_data_to_intakes(events)
+
+    assert result == ["001", "002"]
+    mock_async_sleep.assert_awaited_once_with(5)
+    mock_sleep.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_async_push_events_422_not_retried_after_the_propagation_delay(
+    async_connector: DummyAsyncConnector, faker: Faker
+):
+    events = [faker.word() for _ in range(2)]
+    request_url = urljoin(async_connector.configuration.intake_server, "batch")
+    async_connector.intake_key_propagation_delay = 0
+
+    with (
+        aioresponses() as mocked_responses,
+        patch("sekoia_automation.connector.CHUNK_BYTES_MAX_SIZE", 128),
+    ):
+        mocked_responses.post(
+            request_url, status=422, body="INVALID_INTAKE_KEY", repeat=True
+        )
+
+        with pytest.raises(IntakePushError):
+            await async_connector.push_data_to_intakes(events)
+
+    assert _batch_requests_count(mocked_responses, request_url) == 1
+    assert async_connector._intake_key_rejected is True
+
+
+@pytest.mark.asyncio
+async def test_async_push_events_422_not_retried_once_the_intake_key_was_rejected(
+    async_connector: DummyAsyncConnector, faker: Faker
+):
+    events = [faker.word() for _ in range(2)]
+    request_url = urljoin(async_connector.configuration.intake_server, "batch")
+    async_connector._intake_key_rejected = True
+
+    with (
+        aioresponses() as mocked_responses,
+        patch("sekoia_automation.connector.CHUNK_BYTES_MAX_SIZE", 128),
+    ):
+        mocked_responses.post(request_url, status=422, body="INVALID_INTAKE_KEY")
+        mocked_responses.post(
+            request_url, status=200, payload={"event_ids": ["001", "002"]}
+        )
+
+        # The 422 is not retried
+        with pytest.raises(IntakePushError):
+            await async_connector.push_data_to_intakes(events)
+
+        # Once the intake accepts events again, the next 422 are retried again
+        assert await async_connector.push_data_to_intakes(events) == ["001", "002"]
+
+    assert async_connector._intake_key_rejected is False
+
+
+@pytest.mark.asyncio
+async def test_async_connector_async_next_run_counts_the_events_the_intake_accepted(
+    async_connector: DummyAsyncConnector, faker: Faker
+):
+    async_connector.set_events([[faker.uuid4(), faker.uuid4()]])
+    async_connector.put_forwarded_events = Mock()
+    request_url = urljoin(async_connector.configuration.intake_server, "batch")
+
+    with aioresponses() as mocked_responses:
+        mocked_responses.post(request_url, status=200, payload={"event_ids": ["001"]})
+
+        await async_connector.async_next_run()
+
+    async_connector.put_forwarded_events.assert_called_once_with(intake_key="", count=1)
 
 
 @pytest.mark.asyncio
@@ -465,6 +662,66 @@ async def test_async_push_events_5xx_raises_exception(
             await async_connector.push_data_to_intakes(events)
 
     # Verify error message contains status code
-    assert "Chunk 0 error (503) on attempt 1: Service unavailable" in str(
-        exc_info.value
+    assert exc_info.value.args[0] == "The intake answered HTTP 503: Service unavailable"
+
+
+@pytest.mark.asyncio
+async def test_async_run_does_not_report_errors_of_the_intake_to_sentry(
+    async_connector: DummyAsyncConnector,
+):
+    async def next_run():
+        async_connector.stop()
+        raise IntakePushError(
+            "The intake answered HTTP 422: INVALID_INTAKE_KEY",
+            status_code=422,
+            body="body",
+        )
+
+    async_connector.async_next_run = next_run
+    async_connector._log_intake = Mock()
+
+    await async_connector.async_run()
+
+    async_connector.log_exception.assert_not_called()
+    async_connector._log_intake.assert_called_once_with(
+        "Failed to forward events: The intake answered HTTP 422: INVALID_INTAKE_KEY",
+        level="error",
+        details="response: body",
     )
+
+
+@pytest.mark.asyncio
+async def test_async_run_reports_other_errors_to_sentry(
+    async_connector: DummyAsyncConnector,
+):
+    error = ValueError("bug")
+
+    async def next_run():
+        async_connector.stop()
+        raise error
+
+    async_connector.async_next_run = next_run
+
+    await async_connector.async_run()
+
+    async_connector.log_exception.assert_called_once_with(
+        error, message="Error while running connector DummyAsyncConnector"
+    )
+
+
+@pytest.mark.asyncio
+async def test_async_next_run_counts_the_forwarded_events_when_a_next_push_fails(
+    async_connector: DummyAsyncConnector, faker: Faker
+):
+    async_connector.set_events([[faker.uuid4()], [faker.uuid4()]])
+    async_connector.put_forwarded_events = Mock()
+    request_url = urljoin(async_connector.configuration.intake_server, "batch")
+
+    with aioresponses() as mocked_responses:
+        mocked_responses.post(request_url, status=200, payload={"event_ids": ["001"]})
+        mocked_responses.post(request_url, status=400, body="Bad request")
+
+        with pytest.raises(IntakePushError):
+            await async_connector.async_next_run()
+
+    async_connector.put_forwarded_events.assert_called_once_with(intake_key="", count=1)

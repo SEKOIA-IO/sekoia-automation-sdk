@@ -48,5 +48,14 @@ class AssetConnectorRateLimitError(AutomationSDKError):
         self.retry_after = retry_after
 
 
+class IntakePushError(AutomationSDKError, RuntimeError):
+    """Raised when the intake answers an HTTP error to a push of events."""
+
+    def __init__(self, message: str, status_code: int, body: str = ""):
+        super().__init__(message)
+        self.status_code = status_code
+        self.body = body
+
+
 class EnvironmentRuntimeError(AutomationSDKError):
     """Raised when an issue with the runtime engine (e.g., Fission) is raised"""

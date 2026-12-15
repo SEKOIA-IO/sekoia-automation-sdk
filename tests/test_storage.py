@@ -317,3 +317,27 @@ def test_persistentjson_invalid_utf8(storage):
 
     with PersistentJSON("test.json", data_path=storage) as cache:
         assert cache == {}
+
+
+def test_get_data_path_for_s3_storage_on_fission():
+    from flask import Flask
+
+    app = Flask(__name__)
+    body = {"file_backend": "S3", "aws_bucket_name": "bucket"}
+    get_data_path.cache_clear()
+    try:
+        with (
+            mock.patch.dict(os.environ, {"SYMPHONY_RUNTIME": "fission"}),
+            app.test_request_context("/", method="POST", json=body),
+            mock.patch(
+                "sekoia_automation.storage.get_s3_data_path",
+                return_value=S3Path("/bucket"),
+            ) as get_s3_data_path_mock,
+        ):
+            assert get_data_path() == S3Path("/bucket")
+
+            # The configuration sent in the request body is handed on
+            configuration = get_s3_data_path_mock.call_args.args[0]
+            assert configuration.load("aws_bucket_name") == "bucket"
+    finally:
+        get_data_path.cache_clear()

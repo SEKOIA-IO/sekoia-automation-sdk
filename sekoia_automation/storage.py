@@ -28,12 +28,12 @@ UPLOAD_CHUNK_SIZE = 1024 * 1024 * 50  # 50MB
     retry_error_callback=capture_retry_error,
 )
 def get_s3_data_path(configuration: Configuration | None = None) -> Path:
-    ca_path, cert_path, key_path = _get_tls_client_credentials()
+    configuration = configuration or get_configuration()
+
+    ca_path, cert_path, key_path = _get_tls_client_credentials(configuration)
     config = Config()
     if cert_path and key_path:
         config = Config(client_cert=(cert_path, key_path))
-
-    configuration = configuration or get_configuration()
     bucket_name = configuration.load("aws_bucket_name")
 
     boto3.setup_default_session(
@@ -122,7 +122,7 @@ def get_data_path(configuration: Configuration | None = None) -> Path:
     if file_backend is None or file_backend.upper() != "S3":
         path = get_local_data_path()
     else:
-        path = get_s3_data_path()
+        path = get_s3_data_path(configuration)
 
     if sub_folder := configuration.load("sub_folder", non_exist_ok=True):
         path = path / sub_folder

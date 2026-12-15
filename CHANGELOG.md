@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## 1.31.0 - 2026-12-15
+
 ### Changed
 
 - `PersistentJSON` writes its file on leaving the context manager only when the

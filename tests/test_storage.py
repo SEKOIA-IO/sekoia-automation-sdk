@@ -7,6 +7,7 @@ from pathlib import Path, PosixPath, WindowsPath
 from unittest import mock
 
 import boto3
+import botocore.session
 import pytest
 from botocore.config import Config
 from s3path import S3Path, configuration_map
@@ -102,6 +103,24 @@ def test_write_bytes_s3_single_put():
 
     resource.meta.client.put_object.assert_called_once_with(
         Bucket="bucket", Key="dir/file.json", Body=b"data"
+    )
+
+
+def test_write_bytes_s3_single_put_applies_configured_arguments():
+    resource = mock.Mock()
+    s3_model = botocore.session.get_session().get_service_model("s3")
+    resource.meta.client.meta.service_model = s3_model
+    path = S3Path("/bucket/file.json")
+    # Registered with `register_configuration_parameter(path, parameters=...)`
+    parameters = {"ServerSideEncryption": "AES256", "ContinuationToken": "x"}
+    with mock.patch.object(
+        configuration_map, "get_configuration", return_value=(resource, parameters)
+    ):
+        write_bytes(path, b"data")
+
+    # Like `S3Path.open()`: only the arguments PutObject accepts are passed
+    resource.meta.client.put_object.assert_called_once_with(
+        Bucket="bucket", Key="file.json", Body=b"data", ServerSideEncryption="AES256"
     )
 
 

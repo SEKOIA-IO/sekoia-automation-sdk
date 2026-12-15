@@ -10,10 +10,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `PersistentJSON` writes its file on leaving the context manager only when the
-  data changed, instead of on every use, including read-only ones.
+  data changed, instead of on every use, including read-only ones. A file that
+  is only read keeps its last-modified date: an S3 lifecycle rule expiring
+  objects by age would now expire a checkpoint that stays unchanged.
 - Files of up to 50 MB written to S3 by `PersistentJSON`, `write`,
   `Action.json_result` and connectors' events are sent with a single PutObject
-  request instead of a multipart upload of three requests.
+  request instead of a multipart upload of three requests. Like `S3Path.open()`,
+  it applies the arguments registered with `register_configuration_parameter`
+  (e.g. `ServerSideEncryption`).
 
 ## 1.30.1 - 2026-12-14
 

@@ -114,10 +114,19 @@ def write_bytes(filepath: Path, data: bytes) -> None:
     for a file of a few bytes.
     """
     if isinstance(filepath, S3Path) and len(data) <= SINGLE_PUT_MAX_SIZE:
-        # The resource `S3Path.open()` would use: registered or default
-        resource, _ = configuration_map.get_configuration(filepath)
-        resource.meta.client.put_object(
-            Bucket=filepath.bucket, Key=filepath.key, Body=data
+        # The resource and arguments `S3Path.open()` would use: registered or
+        # default, e.g. ServerSideEncryption or ACL set with
+        # `register_configuration_parameter(path, parameters=...)`
+        resource, parameters = configuration_map.get_configuration(filepath)
+        client = resource.meta.client
+        accepted = client.meta.service_model.operation_model("PutObject").input_shape
+        extra_args = {
+            name: value
+            for name, value in (parameters or {}).items()
+            if name in accepted.members
+        }
+        client.put_object(
+            Bucket=filepath.bucket, Key=filepath.key, Body=data, **extra_args
         )
         return
 
@@ -256,6 +265,10 @@ class PersistentJSON:
                 with self._filepath.open("rb") as fd:
                     try:
                         self._data = meteorjson.loads(fd.read())
+                        # Digest of the data serialized again, not of the bytes
+                        # read: `__exit__` compares it with the serialized data,
+                        # so a file written with another formatting would
+                        # otherwise be rewritten once for nothing
                         self._state.persisted = _digest(meteorjson.dumps(self._data))
                     except JSONDecodeError:
                         # Leave persisted unset so the next exit rewrites the file
@@ -267,17 +280,20 @@ class PersistentJSON:
 
             self._state.loaded = True
 
+    def dump(self):
+        with self._state.lock:
+            self._write(meteorjson.dumps(self._data))
+
     @retry(
         reraise=True,
         wait=wait_exponential(max=6),
         stop=stop_after_attempt(10),
         retry_error_callback=capture_retry_error,
     )
-    def dump(self):
-        with self._state.lock:
-            data = meteorjson.dumps(self._data)
-            write_bytes(self._filepath, data)
-            self._state.persisted = _digest(data)
+    def _write(self, data: bytes) -> None:
+        """Write the serialized data. The caller holds the lock."""
+        write_bytes(self._filepath, data)
+        self._state.persisted = _digest(data)
 
     def __enter__(self):
         self._state.lock.acquire()
@@ -291,8 +307,9 @@ class PersistentJSON:
 
     def __exit__(self, _, __, ___):
         try:
-            if _digest(meteorjson.dumps(self._data)) != self._state.persisted:
-                self.dump()
+            data = meteorjson.dumps(self._data)
+            if _digest(data) != self._state.persisted:
+                self._write(data)
         finally:
             self._state.lock.release()
 

@@ -1,0 +1,118 @@
+name: Version
+
+# Every pull request that changes the package (`sekoia_automation/`, or the
+# package metadata in `pyproject.toml`) must bump the version in
+# `pyproject.toml` and document it in `CHANGELOG.md`: once merged, the
+# `Release` workflow (`publish.yml`) publishes that version. Other changes
+# (tests, CI, docs, tooling configuration) don't need a new version.
+#
+# Make the `Check version bump` job a required status check of the `main`
+# branch so that it is enforced. It always runs, and passes when no bump is
+# needed: a workflow skipped by a `paths` filter would block required checks.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions: {}
+
+jobs:
+  version-bump:
+    name: Check version bump
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read  # for actions/checkout to fetch code, and to look up tags
+    steps:
+      # The PR merge commit: its first parent is the current tip of the base
+      # branch, so `HEAD^1` is what the PR is compared to.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: false
+
+      - name: Check that the version is bumped and documented
+        id: version
+        shell: uv run --no-project --python 3.12 --with packaging python {0}
+        run: |
+          import os
+          import re
+          import subprocess
+          import sys
+          import tomllib
+
+          from packaging.version import InvalidVersion, Version
+
+          PACKAGE_DIR = "sekoia_automation/"
+
+
+          def fail(message: str) -> None:
+              print(f"::error::{message}")
+              sys.exit(1)
+
+
+          def packaging_config(pyproject: dict) -> tuple:
+              """The parts of pyproject.toml that end up in the package, except the version."""
+              project = {key: value for key, value in pyproject.get("project", {}).items() if key != "version"}
+              return project, pyproject.get("build-system"), pyproject.get("tool", {}).get("hatch")
+
+
+          base_pyproject = tomllib.loads(subprocess.check_output(["git", "show", "HEAD^1:pyproject.toml"], text=True))
+          with open("pyproject.toml", "rb") as f:
+              head_pyproject = tomllib.load(f)
+          base = base_pyproject["project"]["version"]
+          head = head_pyproject["project"]["version"]
+
+          changed_files = subprocess.check_output(
+              ["git", "diff", "--name-only", "--no-renames", "HEAD^1", "HEAD"], text=True
+          ).splitlines()
+          package_files = [path for path in changed_files if path.startswith(PACKAGE_DIR)]
+          metadata_changed = packaging_config(base_pyproject) != packaging_config(head_pyproject)
+
+          if not package_files and not metadata_changed and head == base:
+              print("The package is not changed: no new version needed.")
+              sys.exit(0)
+
+          if package_files:
+              print(f"Changed files of the package: {', '.join(package_files)}")
+          if metadata_changed:
+              print("The package metadata in pyproject.toml is changed.")
+
+          try:
+              if Version(head) <= Version(base):
+                  fail(
+                      f"This pull request changes the package, so the version in pyproject.toml ({head}) must be "
+                      f"greater than the one of the base branch ({base})."
+                  )
+          except InvalidVersion as error:
+              fail(f"Invalid version in pyproject.toml: {error}")
+
+          # `## <version> - <date>`, followed by a non-empty section
+          with open("CHANGELOG.md") as f:
+              changelog = f.read()
+          match = re.search(
+              rf"^## {re.escape(head)} - \d{{4}}-\d{{2}}-\d{{2}}[ \t]*$(.*?)(?=^## |\Z)",
+              changelog,
+              flags=re.MULTILINE | re.DOTALL,
+          )
+          if match is None or not match.group(1).strip():
+              fail(f"CHANGELOG.md has no entry for {head} (expected a non-empty '## {head} - YYYY-MM-DD' section).")
+
+          print(f"Version bumped from {base} to {head}.")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"tag=v{head}\n")
+
+      - name: Check that the tag does not already exist
+        if: steps.version.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" > /dev/null 2>&1; then
+            echo "::error::Tag $TAG already exists: bump the version in pyproject.toml."
+            exit 1
+          fi

@@ -12,8 +12,9 @@ from sekoia_automation.aio.helpers import get_or_create_event_loop
 from sekoia_automation.exceptions import (
     AssetConnectorRateLimitError,
 )
+from sekoia_automation.module import ModuleT
 
-from .mixin import AssetConnectorBase
+from .mixin import AssetConnectorBase, AssetConnectorConfigurationT
 from .models.connector import AssetItem, AssetList
 from .utils import (
     TASK_PENDING_STATUSES,
@@ -23,7 +24,7 @@ from .utils import (
 )
 
 
-class AsyncAssetConnector(AssetConnectorBase):
+class AsyncAssetConnector(AssetConnectorBase[AssetConnectorConfigurationT, ModuleT]):
     """
     Async base class for all asset connectors.
 

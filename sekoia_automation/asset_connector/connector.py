@@ -9,8 +9,9 @@ from requests import Response
 from sekoia_automation.exceptions import (
     AssetConnectorRateLimitError,
 )
+from sekoia_automation.module import ModuleT
 
-from .mixin import AssetConnectorBase
+from .mixin import AssetConnectorBase, AssetConnectorConfigurationT
 from .models.connector import AssetItem, AssetList
 from .utils import (
     TASK_PENDING_STATUSES,
@@ -20,7 +21,7 @@ from .utils import (
 )
 
 
-class AssetConnector(AssetConnectorBase):
+class AssetConnector(AssetConnectorBase[AssetConnectorConfigurationT, ModuleT]):
     """
     Base class for all asset connectors.
 

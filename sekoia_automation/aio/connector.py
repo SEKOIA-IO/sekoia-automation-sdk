@@ -9,11 +9,16 @@ from datetime import UTC, datetime
 from pathlib import Path
 from posixpath import join as urljoin
 
-from aiohttp import ClientError, ClientSession
+from aiohttp import ClientConnectionError, ClientError, ClientSession
 from aiolimiter import AsyncLimiter
-from tenacity import AsyncRetrying, retry_if_exception
+from tenacity import (
+    AsyncRetrying,
+    retry_if_exception,
+    stop_any,
+    stop_when_event_set,
+)
 
-from sekoia_automation.aio.helpers import get_or_create_event_loop, limit_concurrency
+from sekoia_automation.aio.helpers import get_or_create_event_loop
 from sekoia_automation.connector import (
     Connector,
     DefaultConnectorConfiguration,
@@ -24,6 +29,10 @@ from sekoia_automation.module import Module
 # HTTP statuses of the intake worth a retry. 422 is what the intake answers while
 # it is not ready yet to receive the events of the intake key.
 TRANSIENT_INTAKE_STATUSES = frozenset({408, 422, 429})
+
+# Seconds to wait before the next run after a failed one, when the connector has
+# no frequency
+RUN_ERROR_BACKOFF = 5
 
 
 class IntakePushError(RuntimeError):
@@ -38,14 +47,14 @@ def is_transient_push_error(exception: BaseException) -> bool:
     """
     Tell whether a failed push to the intake is worth a retry.
 
-    Network errors, timeouts, HTTP 408, 422, 429 and 5xx are transient. Any other
-    error, such as another HTTP 4xx or a `RuntimeError: Event loop is closed`, would
-    fail again on each attempt.
+    Connection errors, timeouts, HTTP 408, 422, 429 and 5xx are transient. Any other
+    error would fail again on each attempt: another HTTP 4xx, an invalid URL, a
+    response that is not JSON, or a `RuntimeError: Event loop is closed`.
     """
     if isinstance(exception, IntakePushError):
         return exception.status in TRANSIENT_INTAKE_STATUSES or exception.status >= 500
 
-    return isinstance(exception, ClientError | TimeoutError)
+    return isinstance(exception, ClientConnectionError | TimeoutError)
 
 
 class AsyncConnector(Connector, ABC):
@@ -149,11 +158,12 @@ class AsyncConnector(Connector, ABC):
         Retry policy of the pushes to the intake.
 
         It keeps the stop and wait strategies of `_retry()`, but sleeps without blocking
-        the event loop and retries only transient errors.
+        the event loop, retries only transient errors and stops once the connector is
+        stopped.
         """
         policy = self._retry()
         return AsyncRetrying(
-            stop=policy.stop,
+            stop=stop_any(policy.stop, stop_when_event_set(self._stop_event)),
             wait=policy.wait,
             retry=retry_if_exception(is_transient_push_error) & policy.retry,
             reraise=True,
@@ -226,8 +236,9 @@ class AsyncConnector(Connector, ABC):
         """
         Custom method to push events to intakes.
 
-        The time of the last events, which the health check relies on, only moves
-        once all the events are pushed.
+        If a chunk fails, the chunks still being sent are cancelled before the error
+        is raised. The time of the last events, which the health check relies on,
+        only moves once at least one chunk is sent and all of them are.
 
         Args:
             events: list[str]
@@ -235,17 +246,35 @@ class AsyncConnector(Connector, ABC):
         Returns:
             list[str]:
         """
-        result_ids = []
+        result_ids: list[str] = []
 
-        chunks = self._chunk_events(events)
+        chunks = list(self._chunk_events(events))
+        if not chunks:
+            return result_ids
+
+        semaphore = asyncio.Semaphore(self.max_concurrency_tasks)
+
+        async def send(session: ClientSession, index: int, chunk: list) -> list[str]:
+            async with semaphore:
+                return await self._async_send_chunk(
+                    session, self._batchapi_url, index, chunk
+                )
 
         async with self.session() as session:
-            forwarders = [
-                self._async_send_chunk(session, self._batchapi_url, chunk_index, chunk)
-                for chunk_index, chunk in enumerate(chunks)
+            tasks = [
+                asyncio.create_task(send(session, index, chunk))
+                for index, chunk in enumerate(chunks)
             ]
-            async for ids in limit_concurrency(forwarders, self.max_concurrency_tasks):
-                result_ids.extend(ids)
+            try:
+                results = await asyncio.gather(*tasks)
+            except BaseException:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
+
+        for ids in results:
+            result_ids.extend(ids)
 
         self._last_events_time = datetime.now(UTC).replace(tzinfo=None)
 
@@ -314,7 +343,7 @@ class AsyncConnector(Connector, ABC):
         """
 
     # Put infinite arg only to have testing easier
-    async def async_run(self) -> None:  # pragma: no cover
+    async def async_run(self) -> None:
         """Runs Connector."""
         while self.running:
             try:
@@ -325,8 +354,7 @@ class AsyncConnector(Connector, ABC):
                     message=f"Error while running connector {self.connector_name}",
                 )
 
-                if self.frequency:
-                    await asyncio.sleep(self.frequency)
+                await asyncio.sleep(self.frequency or RUN_ERROR_BACKOFF)
 
         await self.close_session()
 

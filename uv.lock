@@ -2783,7 +2783,7 @@ wheels = [
 
 [[package]]
 name = "sekoia-automation-sdk"
-version = "1.31.0"
+version = "1.32.0"
 source = { editable = "." }
 dependencies = [
     { name = "aiocsv" },

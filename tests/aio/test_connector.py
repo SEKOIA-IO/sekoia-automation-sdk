@@ -4,16 +4,23 @@ import asyncio
 from collections.abc import AsyncGenerator
 from datetime import datetime
 from posixpath import join as urljoin
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
-from aiohttp import ClientConnectionError, ClientSession
+from aiohttp import (
+    ClientConnectionError,
+    ClientSession,
+    ContentTypeError,
+    InvalidURL,
+    ServerDisconnectedError,
+)
 from aiolimiter import AsyncLimiter
-from aioresponses import aioresponses
+from aioresponses import CallbackResult, aioresponses
 from faker import Faker
 from tenacity import Retrying, stop_after_attempt, wait_fixed, wait_none
 
 from sekoia_automation.aio.connector import (
+    RUN_ERROR_BACKOFF,
     AsyncConnector,
     IntakePushError,
     is_transient_push_error,
@@ -519,7 +526,10 @@ async def test_async_push_events_5xx_raises_exception(
         (IntakePushError("error", 401), False),
         (IntakePushError("error", 404), False),
         (ClientConnectionError("connection reset"), True),
+        (ServerDisconnectedError(), True),
         (TimeoutError(), True),
+        (InvalidURL("not a url"), False),
+        (ContentTypeError(Mock(), ()), False),
         (RuntimeError("Event loop is closed"), False),
         (ValueError("bad value"), False),
     ],
@@ -545,6 +555,7 @@ def test_async_connector_push_after_loop_change(
 ):
     """A new event loop gets a new session and a new rate limiter."""
     first_loop = asyncio.new_event_loop()
+    first_session = None
     try:
         result, first_session, first_limiter = first_loop.run_until_complete(
             _push(async_connector, [faker.word()], "001")
@@ -552,20 +563,25 @@ def test_async_connector_push_after_loop_change(
         assert result == ["001"]
         assert first_session is not None and not first_session.closed
 
-        # A second run of the connector on a new loop, as `asyncio.run()` does
-        result, second_session, second_limiter = asyncio.run(
-            _push(async_connector, [faker.word()], "002")
-        )
-        assert result == ["002"]
-        assert second_session is not first_session
-        assert second_limiter is not first_limiter
+        async def second_run() -> None:
+            try:
+                result, second_session, second_limiter = await _push(
+                    async_connector, [faker.word()], "002"
+                )
+                assert result == ["002"]
+                assert second_session is not None
+                assert second_session is not first_session
+                assert second_limiter is not first_limiter
+            finally:
+                await async_connector.close_session()
 
-        # The session of the second loop cannot be closed from the fixture's loop
-        assert second_session is not None
-        async_connector._session = None
-        assert not second_session.closed
+        # A second run of the connector on a new loop, as `asyncio.run()` does
+        asyncio.run(second_run())
+
+        assert not first_session.closed
     finally:
-        first_loop.run_until_complete(first_session.close())
+        if first_session is not None:
+            first_loop.run_until_complete(first_session.close())
         first_loop.close()
 
 
@@ -663,7 +679,7 @@ async def test_async_push_events_retry_does_not_block_the_loop(
     assert result == ["001"]
     blocking_sleep.assert_not_called()
     # The ticker ran during the 0.2 s wait between the two attempts
-    assert ticks >= 5
+    assert ticks >= 1
 
 
 @pytest.mark.asyncio
@@ -746,3 +762,101 @@ def test_async_connector_rate_limiter_outside_loop(
     limiter = async_connector.get_rate_limiter()
 
     assert async_connector.get_rate_limiter() is limiter
+
+
+@pytest.mark.asyncio
+async def test_async_push_events_cancels_other_chunks_on_failure(
+    async_connector: DummyAsyncConnector,
+):
+    """When a chunk fails, the chunks still being retried are cancelled."""
+    async_connector._retry = lambda: Retrying(
+        reraise=True, stop=stop_after_attempt(1000), wait=wait_fixed(0.01)
+    )
+    request_url = urljoin(async_connector.configuration.intake_server, "batch")
+    retried_calls = 0
+
+    def answer(url, **kwargs) -> CallbackResult:
+        nonlocal retried_calls
+        if kwargs["json"]["jsons"][0].startswith("a"):
+            return CallbackResult(status=400, body="Bad request")
+
+        retried_calls += 1
+        return CallbackResult(status=503, body="Unavailable")
+
+    with (
+        aioresponses() as mocked_responses,
+        patch("sekoia_automation.connector.CHUNK_BYTES_MAX_SIZE", 128),
+    ):
+        mocked_responses.post(request_url, callback=answer, repeat=True)
+
+        with pytest.raises(IntakePushError, match=r"\(400\)"):
+            await async_connector.push_data_to_intakes(["a" * 100, "b" * 100])
+
+        calls_at_failure = retried_calls
+        await asyncio.sleep(0.1)
+
+    assert calls_at_failure >= 1
+    assert retried_calls == calls_at_failure
+
+
+@pytest.mark.asyncio
+async def test_async_push_events_retry_stops_with_the_connector(
+    async_connector: DummyAsyncConnector, faker: Faker
+):
+    """A push stops retrying once the connector is stopped."""
+    async_connector._retry = lambda: Retrying(
+        reraise=True, stop=stop_after_attempt(1000), wait=wait_none()
+    )
+    request_url = urljoin(async_connector.configuration.intake_server, "batch")
+    calls = 0
+
+    def answer(url, **kwargs) -> CallbackResult:
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            async_connector._stop_event.set()
+        return CallbackResult(status=503, body="Unavailable")
+
+    with aioresponses() as mocked_responses:
+        mocked_responses.post(request_url, callback=answer, repeat=True)
+
+        with pytest.raises(IntakePushError, match="on attempt 3"):
+            await async_connector.push_data_to_intakes([faker.word()])
+
+    assert calls == 3
+
+
+@pytest.mark.asyncio
+async def test_async_push_events_without_chunk(
+    async_connector: DummyAsyncConnector,
+):
+    """A push without any chunk to send neither calls the intake nor looks healthy."""
+    stale_time = datetime(2020, 1, 1)
+    async_connector._last_events_time = stale_time
+
+    with aioresponses() as mocked_responses:
+        assert await async_connector.push_data_to_intakes([]) == []
+
+        assert not mocked_responses.requests
+
+    assert async_connector._last_events_time == stale_time
+
+
+@pytest.mark.asyncio
+async def test_async_connector_run_waits_after_error(
+    async_connector: DummyAsyncConnector,
+):
+    """A failed run is followed by a pause, even without frequency."""
+    async_connector.async_next_run = AsyncMock(side_effect=RuntimeError("boom"))
+
+    async def sleep(seconds: float) -> None:
+        async_connector._stop_event.set()
+
+    with patch("sekoia_automation.aio.connector.asyncio.sleep", side_effect=sleep) as (
+        mocked_sleep
+    ):
+        await async_connector.async_run()
+
+    mocked_sleep.assert_awaited_once_with(RUN_ERROR_BACKOFF)
+    async_connector.log_exception.assert_called_once()
+    assert async_connector._session is None

@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Added
+
+- `AsyncConnector.close_session()` closes the intake session and forgets it
+  with the rate limiter, so that modules no longer reset `_session` and
+  `_rate_limiter` themselves.
+
+### Fixed
+
+- `AsyncConnector` creates a new intake session and rate limiter when the event
+  loop changes or the session is closed. A connector run again on a new loop,
+  e.g. by `asyncio.run()` after an error, no longer fails each push with
+  `RuntimeError: Event loop is closed`.
+- `AsyncConnector` waits between two attempts of a push without blocking the
+  event loop, and retries only network errors, timeouts and HTTP 408, 422, 429
+  and 5xx. Other errors, such as the other HTTP 4xx, fail on the first attempt.
+  An override of `_retry()` still sets the stop and wait strategies.
+- `AsyncConnector` refreshes the time of the last events, which the health
+  check relies on, only after a successful push. A connector whose pushes all
+  fail is now reported unhealthy and restarted.
+
 ## 1.31.0 - 2026-12-15
 
 ### Changed

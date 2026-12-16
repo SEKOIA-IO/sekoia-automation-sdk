@@ -22,7 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   e.g. by `asyncio.run()` after an error, no longer fails each push with
   `RuntimeError: Event loop is closed`.
 - `AsyncConnector` waits between two attempts of a push without blocking the
-  event loop, stops retrying once the connector is stopped, and retries only
+  event loop, stops retrying once the connector is stopped, even during the
+  wait between two attempts, and retries only
   connection errors, timeouts and HTTP 408, 422, 429 and 5xx. Other errors,
   such as the other HTTP 4xx, fail on the first attempt. An override of
   `_retry()` still sets the stop and wait strategies.
@@ -33,7 +34,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   connector whose pushes all fail is now reported unhealthy and restarted.
 - After a failed run, `AsyncConnector.async_run()` waits 5 seconds before the
   next one when the connector has no frequency, instead of running again at
-  once.
+  once. This wait, like the one of `frequency`, ends as soon as the connector
+  is stopped, so that `close_session()` and `on_shutdown()` run before the end
+  of the shutdown grace period.
 
 ## 1.31.0 - 2026-12-15
 

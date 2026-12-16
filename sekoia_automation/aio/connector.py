@@ -34,6 +34,9 @@ TRANSIENT_INTAKE_STATUSES = frozenset({408, 422, 429})
 # no frequency
 RUN_ERROR_BACKOFF = 5
 
+# Seconds between two checks of the stop of the connector while it waits
+STOP_POLL_INTERVAL = 0.5
+
 
 class IntakePushError(RuntimeError):
     """The intake answered a push with an HTTP error."""
@@ -159,15 +162,26 @@ class AsyncConnector(Connector, ABC):
 
         It keeps the stop and wait strategies of `_retry()`, but sleeps without blocking
         the event loop, retries only transient errors and stops once the connector is
-        stopped.
+        stopped, even during the wait between two attempts.
         """
         policy = self._retry()
         return AsyncRetrying(
             stop=stop_any(policy.stop, stop_when_event_set(self._stop_event)),
             wait=policy.wait,
             retry=retry_if_exception(is_transient_push_error) & policy.retry,
+            sleep=self._wait_unless_stopped,
             reraise=True,
         )
+
+    async def _wait_unless_stopped(self, seconds: float) -> None:
+        """
+        Wait for `seconds` without blocking the event loop, or less if the connector
+        is stopped meanwhile. Return at once if it is already stopped.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + seconds
+        while self.running and (remaining := deadline - loop.time()) > 0:
+            await asyncio.sleep(min(remaining, STOP_POLL_INTERVAL))
 
     async def _async_send_chunk(
         self, session: ClientSession, url: str, chunk_index: int, chunk: list[str]
@@ -190,8 +204,13 @@ class AsyncConnector(Connector, ABC):
         }
 
         events_ids = []
+        last_error: Exception | None = None
 
         async for attempt in self._async_retry():
+            if last_error is not None and not self.running:
+                # The connector was stopped while waiting for this attempt
+                raise last_error
+
             with attempt:
                 attempt_number = attempt.retry_state.attempt_number
                 try:
@@ -210,6 +229,7 @@ class AsyncConnector(Connector, ABC):
 
                             self.log_exception(exception)
 
+                            last_error = exception
                             raise exception
 
                         result = await response.json()
@@ -221,6 +241,7 @@ class AsyncConnector(Connector, ABC):
                             f"Chunk {chunk_index} error on attempt {attempt_number}"
                         ),
                     )
+                    last_error = error
                     raise
 
         return events_ids
@@ -354,7 +375,7 @@ class AsyncConnector(Connector, ABC):
                     message=f"Error while running connector {self.connector_name}",
                 )
 
-                await asyncio.sleep(self.frequency or RUN_ERROR_BACKOFF)
+                await self._wait_unless_stopped(self.frequency or RUN_ERROR_BACKOFF)
 
         await self.close_session()
 

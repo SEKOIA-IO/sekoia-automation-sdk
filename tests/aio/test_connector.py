@@ -4,7 +4,7 @@ import asyncio
 from collections.abc import AsyncGenerator
 from datetime import datetime
 from posixpath import join as urljoin
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, PropertyMock, patch
 
 import pytest
 from aiohttp import (
@@ -849,14 +849,98 @@ async def test_async_connector_run_waits_after_error(
     """A failed run is followed by a pause, even without frequency."""
     async_connector.async_next_run = AsyncMock(side_effect=RuntimeError("boom"))
 
-    async def sleep(seconds: float) -> None:
+    async def wait(seconds: float) -> None:
         async_connector._stop_event.set()
 
-    with patch("sekoia_automation.aio.connector.asyncio.sleep", side_effect=sleep) as (
-        mocked_sleep
+    with patch.object(
+        async_connector, "_wait_unless_stopped", side_effect=wait
+    ) as mocked_wait:
+        await async_connector.async_run()
+
+    mocked_wait.assert_awaited_once_with(RUN_ERROR_BACKOFF)
+    async_connector.log_exception.assert_called_once()
+    assert async_connector._session is None
+
+
+@pytest.mark.asyncio
+async def test_async_connector_run_does_not_wait_once_stopped(
+    async_connector: DummyAsyncConnector,
+):
+    """A run that fails because the connector is stopped is not followed by a pause."""
+
+    async def stop_and_fail() -> None:
+        async_connector._stop_event.set()
+        raise IntakePushError("Chunk 0 error (503) on attempt 1: Unavailable", 503)
+
+    async_connector.async_next_run = AsyncMock(side_effect=stop_and_fail)
+    async_connector.on_shutdown = AsyncMock()
+
+    with (
+        patch.object(
+            DummyAsyncConnector,
+            "frequency",
+            new_callable=PropertyMock,
+            return_value=3600,
+        ),
+        patch("sekoia_automation.aio.connector.asyncio.sleep") as mocked_sleep,
     ):
         await async_connector.async_run()
 
-    mocked_sleep.assert_awaited_once_with(RUN_ERROR_BACKOFF)
-    async_connector.log_exception.assert_called_once()
-    assert async_connector._session is None
+    mocked_sleep.assert_not_called()
+    async_connector.on_shutdown.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_async_connector_wait_unless_stopped(
+    async_connector: DummyAsyncConnector,
+):
+    """The wait ends early once the connector is stopped."""
+    loop = asyncio.get_running_loop()
+    loop.call_later(0.05, async_connector._stop_event.set)
+
+    started = loop.time()
+    await async_connector._wait_unless_stopped(60)
+
+    assert loop.time() - started < 2
+
+
+@pytest.mark.asyncio
+async def test_async_connector_wait_unless_stopped_full_wait(
+    async_connector: DummyAsyncConnector,
+):
+    """Without a stop, the wait lasts the given time."""
+    loop = asyncio.get_running_loop()
+
+    started = loop.time()
+    await async_connector._wait_unless_stopped(0.1)
+
+    assert loop.time() - started >= 0.1
+
+
+@pytest.mark.asyncio
+async def test_async_push_events_no_attempt_after_stop_during_wait(
+    async_connector: DummyAsyncConnector, faker: Faker
+):
+    """A stop received during the wait between two attempts prevents the next one."""
+    async_connector._retry = lambda: Retrying(
+        reraise=True, stop=stop_after_attempt(1000), wait=wait_fixed(60)
+    )
+    request_url = urljoin(async_connector.configuration.intake_server, "batch")
+    loop = asyncio.get_running_loop()
+    calls = 0
+
+    def answer(url, **kwargs) -> CallbackResult:
+        nonlocal calls
+        calls += 1
+        loop.call_later(0.05, async_connector._stop_event.set)
+        return CallbackResult(status=503, body="Unavailable")
+
+    with aioresponses() as mocked_responses:
+        mocked_responses.post(request_url, callback=answer, repeat=True)
+
+        started = loop.time()
+        with pytest.raises(IntakePushError, match="on attempt 1"):
+            await async_connector.push_data_to_intakes([faker.word()])
+
+    assert calls == 1
+    assert loop.time() - started < 2

@@ -1,3 +1,4 @@
+import hashlib
 import threading
 import uuid
 from functools import lru_cache
@@ -9,7 +10,7 @@ import boto3
 import meteorjson
 from botocore.config import Config
 from loguru import logger
-from s3path import S3Path, register_configuration_parameter
+from s3path import S3Path, configuration_map, register_configuration_parameter
 from tenacity import retry, stop_after_attempt, wait_exponential
 
 from sekoia_automation import constants
@@ -18,6 +19,10 @@ from sekoia_automation.utils import capture_retry_error, chunks
 
 FilePath = Path | str
 UPLOAD_CHUNK_SIZE = 1024 * 1024 * 50  # 50MB
+
+# Largest payload written to S3 with a single PutObject request. Bigger ones go
+# through `S3Path.open()`, which uploads them in parts.
+SINGLE_PUT_MAX_SIZE = UPLOAD_CHUNK_SIZE
 
 
 @lru_cache
@@ -100,6 +105,36 @@ def _get_tls_client_credentials(
     return ca_path, cert_path, key_path
 
 
+def write_bytes(filepath: Path, data: bytes) -> None:
+    """Write `data` to `filepath`, replacing its content.
+
+    On S3, a payload of up to `SINGLE_PUT_MAX_SIZE` bytes is sent with a single
+    PutObject request. Writing through `S3Path.open()` always creates a
+    multipart upload (three requests, and more I/O on the storage side), even
+    for a file of a few bytes.
+    """
+    if isinstance(filepath, S3Path) and len(data) <= SINGLE_PUT_MAX_SIZE:
+        # The resource and arguments `S3Path.open()` would use: registered or
+        # default, e.g. ServerSideEncryption or ACL set with
+        # `register_configuration_parameter(path, parameters=...)`
+        resource, parameters = configuration_map.get_configuration(filepath)
+        client = resource.meta.client
+        accepted = client.meta.service_model.operation_model("PutObject").input_shape
+        extra_args = {
+            name: value
+            for name, value in (parameters or {}).items()
+            if name in accepted.members
+        }
+        client.put_object(
+            Bucket=filepath.bucket, Key=filepath.key, Body=data, **extra_args
+        )
+        return
+
+    with filepath.open("wb") as out:
+        for chunk in chunks(data, UPLOAD_CHUNK_SIZE):
+            out.write(chunk)
+
+
 def get_local_data_path() -> Path:
     return Path(constants.DATA_STORAGE)
 
@@ -129,6 +164,11 @@ def get_data_path(configuration: Configuration | None = None) -> Path:
     return path
 
 
+def _digest(data: bytes) -> bytes:
+    # A digest rather than the content, so big files are not kept in memory twice
+    return hashlib.blake2b(data).digest()
+
+
 class _SharedJSONState:
     """In-memory content of a JSON file and the lock guarding its transactions.
 
@@ -136,10 +176,13 @@ class _SharedJSONState:
     opened on that file.
     """
 
-    __slots__ = ("__weakref__", "data", "loaded", "lock")
+    __slots__ = ("__weakref__", "data", "loaded", "lock", "persisted")
 
     def __init__(self) -> None:
         self.data: dict = {}
+        # Digest of the file content as last read or written,
+        # None when unknown (file missing, unreadable or not loaded yet)
+        self.persisted: bytes | None = None
         # Whether the file was read, even if it was missing or empty
         self.loaded = False
         self.lock = threading.RLock()
@@ -180,6 +223,9 @@ class PersistentJSON:
     and lock: using the context manager is a transaction, so an instance never
     writes back keys that another instance changed in the meantime.
 
+    Leaving the context manager writes the file only when the data differs
+    from what was last read from or written to it.
+
     Args:
     ----
         filepath (str): path of the JSON file used to persist data.
@@ -219,7 +265,13 @@ class PersistentJSON:
                 with self._filepath.open("rb") as fd:
                     try:
                         self._data = meteorjson.loads(fd.read())
+                        # Digest of the data serialized again, not of the bytes
+                        # read: `__exit__` compares it with the serialized data,
+                        # so a file written with another formatting would
+                        # otherwise be rewritten once for nothing
+                        self._state.persisted = _digest(meteorjson.dumps(self._data))
                     except JSONDecodeError:
+                        # Leave persisted unset so the next exit rewrites the file
                         logger.warning(
                             "Invalid JSON content in {filepath}, starting empty",
                             filepath=str(self._filepath),
@@ -228,18 +280,20 @@ class PersistentJSON:
 
             self._state.loaded = True
 
+    def dump(self):
+        with self._state.lock:
+            self._write(meteorjson.dumps(self._data))
+
     @retry(
         reraise=True,
         wait=wait_exponential(max=6),
         stop=stop_after_attempt(10),
         retry_error_callback=capture_retry_error,
     )
-    def dump(self):
-        with self._state.lock:
-            with self._filepath.open("wb") as out:
-                data = meteorjson.dumps(self._data)
-                for chunk in chunks(data, UPLOAD_CHUNK_SIZE):
-                    out.write(chunk)
+    def _write(self, data: bytes) -> None:
+        """Write the serialized data. The caller holds the lock."""
+        write_bytes(self._filepath, data)
+        self._state.persisted = _digest(data)
 
     def __enter__(self):
         self._state.lock.acquire()
@@ -253,7 +307,9 @@ class PersistentJSON:
 
     def __exit__(self, _, __, ___):
         try:
-            self.dump()
+            data = meteorjson.dumps(self._data)
+            if _digest(data) != self._state.persisted:
+                self._write(data)
         finally:
             self._state.lock.release()
 
@@ -314,8 +370,6 @@ def write(
         data = content.encode("utf-8")
     else:
         data = meteorjson.dumps(content)
-    with filepath.open("wb") as out:
-        for chunk in chunks(data, UPLOAD_CHUNK_SIZE):
-            out.write(chunk)
+    write_bytes(filepath, data)
 
     return filepath.relative_to(data_path)

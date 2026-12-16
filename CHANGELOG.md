@@ -26,7 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   wait between two attempts, and retries only
   connection errors, timeouts and HTTP 408, 422, 429 and 5xx. Other errors,
   such as the other HTTP 4xx, fail on the first attempt. An override of
-  `_retry()` still sets the stop and wait strategies.
+  `_retry()` still sets the stop and wait strategies. A failed attempt on a
+  connection error or a timeout is logged as a warning, which is sent to the
+  logs API with the next batch instead of at once with a blocking request.
 - When a chunk of a push fails, `AsyncConnector` cancels the other chunks still
   being sent before raising the error.
 - `AsyncConnector` refreshes the time of the last events, which the health

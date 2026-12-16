@@ -690,7 +690,7 @@ async def test_async_push_events_retry_does_not_block_the_loop(
 async def test_async_push_events_network_error_retried(
     async_connector: DummyAsyncConnector, faker: Faker, error: Exception
 ):
-    """Network errors and timeouts are logged and retried."""
+    """Network errors and timeouts are logged as warnings and retried."""
     request_url = urljoin(async_connector.configuration.intake_server, "batch")
 
     with aioresponses() as mocked_responses:
@@ -700,12 +700,34 @@ async def test_async_push_events_network_error_retried(
         result = await async_connector.push_data_to_intakes([faker.word()])
 
     assert result == ["001"]
-    async_connector.log_exception.assert_called_once()
-    assert async_connector.log_exception.call_args.args[0] is error
-    assert (
-        async_connector.log_exception.call_args.kwargs["message"]
-        == "Chunk 0 error on attempt 1"
+    async_connector.log_exception.assert_not_called()
+    async_connector.log.assert_called_once_with(
+        message=f"Chunk 0 error on attempt 1: {error!r}", level="warning"
     )
+
+
+@pytest.mark.asyncio
+async def test_async_push_events_network_error_not_sent_at_once_to_logs_api(
+    async_connector: DummyAsyncConnector, faker: Faker
+):
+    """The log of a network error waits for the next batch to the logs API."""
+    # Use the real logging methods of Trigger
+    del async_connector.log
+    del async_connector.log_exception
+    request_url = urljoin(async_connector.configuration.intake_server, "batch")
+
+    with (
+        aioresponses() as mocked_responses,
+        patch.object(async_connector, "_send_logs_to_api") as send_logs,
+    ):
+        mocked_responses.post(request_url, exception=ClientConnectionError("reset"))
+        mocked_responses.post(request_url, status=200, payload={"event_ids": ["001"]})
+
+        result = await async_connector.push_data_to_intakes([faker.word()])
+
+    assert result == ["001"]
+    send_logs.assert_not_called()
+    assert async_connector._logs[-1]["level"] == "warning"
 
 
 @pytest.mark.asyncio

@@ -235,11 +235,15 @@ class AsyncConnector(Connector, ABC):
                         result = await response.json()
                         events_ids.extend(result.get("event_ids", []))
                 except (ClientError, TimeoutError) as error:
-                    self.log_exception(
-                        error,
+                    # A warning, unlike an error, is not sent at once to the logs API
+                    # with a blocking request: during a network outage, that API is
+                    # likely unreachable too.
+                    self.log(
                         message=(
-                            f"Chunk {chunk_index} error on attempt {attempt_number}"
+                            f"Chunk {chunk_index} error on attempt {attempt_number}: "
+                            f"{error!r}"
                         ),
+                        level="warning",
                     )
                     last_error = error
                     raise

@@ -102,7 +102,8 @@ class Action(ModuleItem):
     def execute(self) -> None:
         try:
             try:
-                self._ensure_data_path_set()
+                # The storage is set up on first use of `data_path`: most actions
+                # read and write no file, and the setup takes a third of a second
                 self.set_task_as_running()
                 self._results = self.run(self.arguments)
             except Exception:

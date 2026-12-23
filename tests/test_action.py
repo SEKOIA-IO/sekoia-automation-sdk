@@ -233,6 +233,52 @@ def test_action_execute_detaches_log_handler(mock_volume):
         assert [log["message"] for log in action.logs] == ["from run"]
 
 
+def test_action_execute_sets_up_the_storage_only_when_used(mock_volume):
+    class NoFileAction(Action):
+        def run(self, arguments):
+            return {"done": True}
+
+    with (
+        requests_mock.Mocker() as rmock,
+        patch("sekoia_automation.module.get_data_path") as get_data_path,
+    ):
+        rmock.patch(FAKE_URL)
+
+        NoFileAction().execute()
+
+    get_data_path.assert_not_called()
+    assert rmock.last_request.json() == {
+        "results": {"done": True},
+        "status": "finished",
+    }
+
+
+def test_action_execute_reports_a_storage_failure_after_running(mock_volume):
+    class FileAction(Action):
+        def run(self, arguments):
+            return self.json_result("result", {"done": True})
+
+    action = FileAction()
+    with (
+        requests_mock.Mocker() as rmock,
+        patch(
+            "sekoia_automation.module.get_data_path",
+            side_effect=ConnectionError("unreachable"),
+        ),
+        patch("sentry_sdk.capture_exception"),
+    ):
+        rmock.patch(FAKE_URL)
+
+        action.execute()
+
+    assert [r.json()["status"] for r in rmock.request_history] == [
+        "running",
+        "finished",
+    ]
+    assert "ConnectionError: unreachable" in rmock.last_request.json()["error"]
+    assert "Impossible access the object storage" in rmock.last_request.json()["logs"]
+
+
 def test_action_json_argument(storage):
     action = DummyAction(data_path=storage)
 

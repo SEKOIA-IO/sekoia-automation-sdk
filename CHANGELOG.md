@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## 1.32.1 - 2026-12-20
+
+### Changed
+
+- `Action.execute()` no longer sets up the object storage before the action
+  starts: `data_path` sets it up on first use. An action that reads and writes
+  no file reports itself running about 0.2 to 0.5 s sooner, as it no longer
+  creates an S3 client and checks the bucket. A storage that cannot be reached
+  now fails the action after it reported itself running, with the same error
+  and logs as before.
+
 ## 1.32.0 - 2026-12-16
 
 ### Added

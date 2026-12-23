@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## 1.32.2 - 2026-12-23
 
+### Changed
+
+- The test suite runs about twice as fast, mainly because a test no longer
+  leaves its Sentry client active for the next ones.
+
 ### Fixed
 
 - `synchronize-library --check-image-on-registry` requires the module image

@@ -45,9 +45,20 @@ class DummyAsyncConnector(AsyncConnector):
             yield event, None
 
 
+class _UnlimitedAsyncLimiter(AsyncLimiter):
+    """Lift the rate limit of the connector, of one batch per second"""
+
+    def __init__(self, max_rate: float, time_period: float = 60) -> None:
+        super().__init__(1000, time_period)
+
+
 @pytest.fixture
 def async_connector(storage, mocked_trigger_logs, faker: Faker, event_loop):
-    with patch("sentry_sdk.set_tag"):
+    # Tests pushing several batches must not wait one second between them
+    with (
+        patch("sentry_sdk.set_tag"),
+        patch("sekoia_automation.aio.connector.AsyncLimiter", _UnlimitedAsyncLimiter),
+    ):
         async_connector = DummyAsyncConnector(data_path=storage)
 
         async_connector.trigger_activation = "2022-03-14T11:16:14.236930Z"

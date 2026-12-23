@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## 1.32.2 - 2026-12-23
+
+### Changed
+
+- The test suite runs about twice as fast, mainly because a test no longer
+  leaves its Sentry client active for the next ones.
+
+### Fixed
+
+- `synchronize-library --check-image-on-registry` requires the module image
+  only for modules with actions, triggers or connectors, the only ones that run
+  in it. A module made only of its manifest, which has no image, no longer fails
+  with `Image ... not available on registry`.
+
 ## 1.32.1 - 2026-12-20
 
 ### Changed

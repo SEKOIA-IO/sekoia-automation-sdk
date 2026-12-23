@@ -2,6 +2,7 @@
 
 import json
 import time
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from aioresponses import aioresponses
@@ -9,6 +10,15 @@ from faker import Faker
 
 from sekoia_automation.http.aio.http_client import AsyncHttpClient
 from sekoia_automation.http.http_client import Method
+
+
+@pytest.fixture
+def no_backoff_wait():
+    """Do not wait between the attempts of a request"""
+    with patch(
+        "sekoia_automation.http.aio.http_client.asyncio.sleep", new_callable=AsyncMock
+    ) as sleep:
+        yield sleep
 
 
 @pytest.mark.asyncio
@@ -54,7 +64,8 @@ async def test_rate_limited_workflow_async_http_client(
         base_url: str
         session_faker: Faker
     """
-    client = AsyncHttpClient.create(max_rate=1, time_period=1)
+    # 1 request per 0.1 second
+    client = AsyncHttpClient.create(max_rate=1, time_period=0.1)
 
     data = session_faker.json(
         data_columns={"test": ["name", "name", "name"]},
@@ -80,7 +91,7 @@ async def test_rate_limited_workflow_async_http_client(
 
         time_end = time.time()
 
-        assert time_end - time_start >= 2
+        assert time_end - time_start >= 0.2
 
 
 @pytest.mark.asyncio
@@ -94,7 +105,8 @@ async def test_rate_limited_workflow_async_http_client_1(
         base_url: str
         session_faker: Faker
     """
-    client = AsyncHttpClient.create(max_rate=1, time_period=1)
+    # 1 request per 0.1 second
+    client = AsyncHttpClient.create(max_rate=1, time_period=0.1)
 
     data = session_faker.json(
         data_columns={"test": ["name", "name", "name"]},
@@ -120,12 +132,12 @@ async def test_rate_limited_workflow_async_http_client_1(
 
         time_end = time.time()
 
-        assert time_end - time_start >= 2
+        assert time_end - time_start >= 0.2
 
 
 @pytest.mark.asyncio
 async def test_retry_workflow_get_async_http_client(
-    base_url: str, session_faker: Faker
+    base_url: str, session_faker: Faker, no_backoff_wait
 ):
     """
     Test simple workflow of AsyncHttpClient.
@@ -167,7 +179,7 @@ async def test_retry_workflow_get_async_http_client(
 
 @pytest.mark.asyncio
 async def test_retry_workflow_post_async_http_client(
-    base_url: str, session_faker: Faker
+    base_url: str, session_faker: Faker, no_backoff_wait
 ):
     """
     Test simple workflow of AsyncHttpClient.
@@ -214,7 +226,7 @@ async def test_retry_workflow_post_async_http_client(
 
 @pytest.mark.asyncio
 async def test_retry_workflow_put_async_http_client(
-    base_url: str, session_faker: Faker
+    base_url: str, session_faker: Faker, no_backoff_wait
 ):
     """
     Test simple workflow of AsyncHttpClient.
@@ -261,7 +273,7 @@ async def test_retry_workflow_put_async_http_client(
 
 @pytest.mark.asyncio
 async def test_retry_workflow_head_async_http_client(
-    base_url: str, session_faker: Faker
+    base_url: str, session_faker: Faker, no_backoff_wait
 ):
     """
     Test simple workflow of AsyncHttpClient.
@@ -301,7 +313,7 @@ async def test_retry_workflow_head_async_http_client(
 
 @pytest.mark.asyncio
 async def test_retry_workflow_delete_async_http_client(
-    base_url: str, session_faker: Faker
+    base_url: str, session_faker: Faker, no_backoff_wait
 ):
     """
     Test simple workflow of AsyncHttpClient.
@@ -341,7 +353,7 @@ async def test_retry_workflow_delete_async_http_client(
 
 @pytest.mark.asyncio
 async def test_retry_workflow_patch_async_http_client(
-    base_url: str, session_faker: Faker
+    base_url: str, session_faker: Faker, no_backoff_wait
 ):
     """
     Test simple workflow of AsyncHttpClient.

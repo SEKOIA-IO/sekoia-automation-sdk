@@ -15,6 +15,7 @@ from s3path import S3Path, configuration_map
 from sekoia_automation import storage as storage_module
 from sekoia_automation.storage import (
     SINGLE_PUT_MAX_SIZE,
+    STORAGE_RETRY_TIMEOUT,
     PersistentJSON,
     _get_tls_client_credentials,
     get_data_path,
@@ -340,7 +341,7 @@ def test_persistentjson_invalid_content(storage):
         assert cache == {}
 
 
-def test_get_s3_data_path_missing_bucket(tls_storage):
+def test_get_s3_data_path_missing_bucket(tls_storage, fake_clock):
     mocked = dict(
         AWS_BUCKET_NAME="bucket",
         AWS_ACCESS_KEY_ID="access_key",
@@ -353,7 +354,6 @@ def test_get_s3_data_path_missing_bucket(tls_storage):
         mock.patch.dict(os.environ, mocked),
         mock.patch("boto3.resource"),
         mock.patch.object(S3Path, "exists", return_value=False),
-        mock.patch("time.sleep"),
         pytest.raises(ValueError, match="Bucket doesn't exist"),
     ):
         get_s3_data_path()
@@ -373,11 +373,10 @@ def test_get_data_path_for_s3_storage(config_storage):
         get_data_path.cache_clear()
 
 
-def test_persistentjson_releases_lock_when_load_fails(storage):
+def test_persistentjson_releases_lock_when_load_fails(storage, fake_clock):
     persistent = PersistentJSON("test.json", data_path=storage)
     with (
         mock.patch.object(Path, "is_file", side_effect=OSError("unavailable")),
-        mock.patch("time.sleep"),
         pytest.raises(OSError, match="unavailable"),
     ):
         with persistent:
@@ -395,6 +394,88 @@ def test_persistentjson_releases_lock_when_load_fails(storage):
     thread.start()
     thread.join()
     assert acquired == [True]
+
+
+class FakeClock:
+    """Stands for the `time` module in tenacity: sleeping moves the clock."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+@pytest.fixture
+def fake_clock():
+    clock = FakeClock()
+    with (
+        mock.patch("tenacity.time", clock),
+        mock.patch("tenacity.nap.time", clock),
+    ):
+        yield clock
+
+
+def test_persistentjson_write_retries_past_ten_attempts(storage, fake_clock):
+    persistent = PersistentJSON("test.json", data_path=storage)
+    with mock.patch.object(
+        storage_module,
+        "write_bytes",
+        side_effect=[OSError("unavailable")] * 12 + [None],
+    ) as write_bytes_mock:
+        with persistent as cache:
+            cache["key"] = "value"
+
+    assert write_bytes_mock.call_count == 13
+    assert fake_clock.now < STORAGE_RETRY_TIMEOUT
+    assert max(fake_clock.sleeps) == 30
+
+
+def test_persistentjson_write_stops_retrying_after_timeout(storage, fake_clock):
+    persistent = PersistentJSON("test.json", data_path=storage)
+    with (
+        mock.patch.object(
+            storage_module, "write_bytes", side_effect=OSError("unavailable")
+        ) as write_bytes_mock,
+        pytest.raises(OSError, match="unavailable"),
+    ):
+        with persistent as cache:
+            cache["key"] = "value"
+
+    # Waits of 1, 2, 4, 8, 16 then 30 seconds until 300 seconds have passed
+    assert fake_clock.now == 301
+    assert write_bytes_mock.call_count == len(fake_clock.sleeps) + 1 == 15
+
+
+def test_write_retries_only_the_failed_step(storage, fake_clock):
+    with mock.patch.object(
+        storage_module,
+        "write_bytes",
+        side_effect=[OSError("unavailable")] * 12 + [None],
+    ) as write_bytes_mock:
+        write("test.txt", "content", data_path=storage)
+
+    # One temp directory and one 300 s budget: the retry is not stacked on another one
+    assert len([p for p in storage.iterdir() if p.is_dir()]) == 1
+    assert write_bytes_mock.call_count == 13
+    assert fake_clock.now < STORAGE_RETRY_TIMEOUT
+
+
+def test_write_stops_retrying_after_timeout(storage, fake_clock):
+    with (
+        mock.patch.object(
+            storage_module, "write_bytes", side_effect=OSError("unavailable")
+        ),
+        pytest.raises(OSError, match="unavailable"),
+    ):
+        write("test.txt", "content", data_path=storage)
+
+    assert fake_clock.now == 301
 
 
 def test_persistentjson_nested_contexts_on_empty_file(storage):

@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## 1.31.1 - 2026-12-16
+
+### Changed
+
+- Storage operations (`PersistentJSON`, `write`, `temp_directory` and the S3
+  bucket check) retry for up to 5 minutes (`STORAGE_RETRY_TIMEOUT`), with waits
+  of up to 30 seconds, instead of 10 attempts over about 43 seconds. A storage
+  outage of a few minutes no longer makes a checkpoint save fail, which made the
+  next run restart from the previous checkpoint and collect events again.
+- `write` retries the file upload alone instead of the whole call, so its retry
+  does not stack on those of `temp_directory` and of the bucket check, and a
+  retry no longer creates another temporary directory.
+- Every error is still retried, so a missing bucket or a denied access (403)
+  now takes up to 5 minutes to surface instead of about 43 seconds.
+
 ## 1.31.0 - 2026-12-15
 
 ### Changed

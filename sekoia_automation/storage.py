@@ -11,7 +11,7 @@ import meteorjson
 from botocore.config import Config
 from loguru import logger
 from s3path import S3Path, configuration_map, register_configuration_parameter
-from tenacity import retry, stop_after_attempt, wait_exponential
+from tenacity import retry, stop_after_delay, wait_exponential
 
 from sekoia_automation import constants
 from sekoia_automation.configuration import Configuration, get_configuration
@@ -24,14 +24,20 @@ UPLOAD_CHUNK_SIZE = 1024 * 1024 * 50  # 50MB
 # through `S3Path.open()`, which uploads them in parts.
 SINGLE_PUT_MAX_SIZE = UPLOAD_CHUNK_SIZE
 
+# Seconds during which a failing storage operation is retried, so that it
+# outlasts a storage outage of a few minutes (e.g. a backend switch)
+STORAGE_RETRY_TIMEOUT = 300
 
-@lru_cache
-@retry(
+_retry_storage = retry(
     reraise=True,
-    wait=wait_exponential(max=6),
-    stop=stop_after_attempt(10),
+    wait=wait_exponential(max=30),
+    stop=stop_after_delay(STORAGE_RETRY_TIMEOUT),
     retry_error_callback=capture_retry_error,
 )
+
+
+@lru_cache
+@_retry_storage
 def get_s3_data_path(configuration: Configuration | None = None) -> Path:
     configuration = configuration or get_configuration()
 
@@ -250,12 +256,7 @@ class PersistentJSON:
     def _data(self, value: dict) -> None:
         self._state.data = value
 
-    @retry(
-        reraise=True,
-        wait=wait_exponential(max=6),
-        stop=stop_after_attempt(10),
-        retry_error_callback=capture_retry_error,
-    )
+    @_retry_storage
     def load(self):
         with self._state.lock:
             if self._state.loaded:
@@ -284,12 +285,7 @@ class PersistentJSON:
         with self._state.lock:
             self._write(meteorjson.dumps(self._data))
 
-    @retry(
-        reraise=True,
-        wait=wait_exponential(max=6),
-        stop=stop_after_attempt(10),
-        retry_error_callback=capture_retry_error,
-    )
+    @_retry_storage
     def _write(self, data: bytes) -> None:
         """Write the serialized data. The caller holds the lock."""
         write_bytes(self._filepath, data)
@@ -314,12 +310,7 @@ class PersistentJSON:
             self._state.lock.release()
 
 
-@retry(
-    reraise=True,
-    wait=wait_exponential(max=6),
-    stop=stop_after_attempt(10),
-    retry_error_callback=capture_retry_error,
-)
+@_retry_storage
 def temp_directory(data_path: Path | None = None) -> str:
     """Create a temporary directory inside data storage.
 
@@ -334,12 +325,6 @@ def temp_directory(data_path: Path | None = None) -> str:
     return name
 
 
-@retry(
-    reraise=True,
-    wait=wait_exponential(max=6),
-    stop=stop_after_attempt(10),
-    retry_error_callback=capture_retry_error,
-)
 def write(
     filename: str,
     content: dict | str,
@@ -370,6 +355,7 @@ def write(
         data = content.encode("utf-8")
     else:
         data = meteorjson.dumps(content)
-    write_bytes(filepath, data)
+    # Each storage step retries on its own: retrying the whole call would stack retries
+    _retry_storage(write_bytes)(filepath, data)
 
     return filepath.relative_to(data_path)

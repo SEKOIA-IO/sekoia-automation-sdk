@@ -891,6 +891,24 @@ def test_registry_check_hwl_documents_only_module(tmp_path, module, requests_moc
     check.assert_not_called()
 
 
+def test_registry_check_manifest_only_module(tmp_path, module, requests_mock):
+    """A module made only of its manifest has no image to check"""
+    module_path = tmp_path / "manifest_only_module"
+    module_path.mkdir()
+    (module_path / "manifest.json").write_text(json.dumps(module))
+    requests_mock.get(f"{SYMPOHNY_URL}/modules/{module['uuid']}", status_code=404)
+    create = requests_mock.post(f"{SYMPOHNY_URL}/modules")
+    requests_mock.put(f"{SYMPOHNY_URL}/modules/{module['uuid']}/hwl")
+    lib = SyncLibrary(SYMPOHNY_URL, API_KEY, tmp_path, registry_check=True)
+
+    with patch.object(SyncLibrary, "check_image_on_registry") as check:
+        lib.load_module(module_path)
+
+    check.assert_not_called()
+    assert create.call_count == 1
+    assert create.last_request.json()["uuid"] == module["uuid"]
+
+
 def test_hwl_symbolic_links_refused(tmp_path):
     outside = tmp_path / "outside.yml"
     outside.write_text("secret: value")

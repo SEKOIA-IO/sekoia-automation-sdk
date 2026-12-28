@@ -11,7 +11,7 @@ from functools import cached_property
 from os.path import join as urljoin
 from typing import Any, TypeAlias
 
-import orjson
+import meteorjson
 import requests
 import sentry_sdk
 from pydantic import BaseModel
@@ -23,6 +23,7 @@ from sekoia_automation.connector.metrics import MetricsMixin
 from sekoia_automation.constants import CHUNK_BYTES_MAX_SIZE, EVENT_BYTES_MAX_SIZE
 from sekoia_automation.exceptions import IntakePushError, TriggerConfigurationError
 from sekoia_automation.module import LogLevelStr
+from sekoia_automation.storage import write_bytes
 from sekoia_automation.trigger import Trigger
 from sekoia_automation.utils import get_annotation_for, get_as_model
 
@@ -54,8 +55,8 @@ def describe_intake_response(text: str) -> str:
         str: The error codes, else the detail, else the beginning of the body
     """
     try:
-        payload = orjson.loads(text)
-    except orjson.JSONDecodeError:
+        payload = meteorjson.loads(text)
+    except meteorjson.JSONDecodeError:
         return text[:INTAKE_RESPONSE_LOG_SIZE]
 
     if isinstance(payload, dict):
@@ -85,7 +86,7 @@ def intake_push_error(status: int, text: str) -> IntakePushError:
     """
     return IntakePushError(
         f"The intake answered HTTP {status}: {describe_intake_response(text)}",
-        status_code=status,
+        status=status,
         body=text[:INTAKE_RESPONSE_LOG_SIZE],
     )
 
@@ -257,17 +258,17 @@ class Connector(Trigger, MetricsMixin, ABC):
             self._intake_key_rejected = False
             self._log_intake("The intake accepts the events again", level="info")
 
-    def _on_push_failed(self, nb_events: int, status: int | None) -> None:
+    def _on_push_failed(self, nb_events: int, reason: int | str = "error") -> None:
         """
         Account for events the intake did not accept
 
         Args:
             nb_events: int
-            status: int | None: The HTTP status of the intake, None without one
+            reason: int | str: The HTTP status of the intake, else `error`
         """
         self.put_undelivered_events(
             intake_key=self.configuration.intake_key,
-            reason=str(status) if status else "error",
+            reason=str(reason),
             count=nb_events,
         )
 
@@ -352,14 +353,14 @@ class Connector(Trigger, MetricsMixin, ABC):
                 raise intake_push_error(res.status_code, res.text)
             collect_ids[chunk_index] = res.json().get("event_ids", [])
         except IntakePushError as ex:
-            self._on_push_failed(len(chunk), ex.status_code)
+            self._on_push_failed(len(chunk), ex.status)
             self._log_intake(
                 f"Failed to forward events: {ex.args[0]}",
                 level="error",
                 details=f"{len(chunk)} events, response: {ex.body}",
             )
         except Exception as ex:
-            self._on_push_failed(len(chunk), None)
+            self._on_push_failed(len(chunk))
             message = f"Failed to forward {len(chunk)} events"
             self.log(message=message, level="error")
             self.log_exception(ex, message=message)
@@ -460,8 +461,7 @@ class Connector(Trigger, MetricsMixin, ABC):
         work_dir.mkdir(parents=True, exist_ok=True)
 
         event_path = work_dir.joinpath("event.json")
-        with event_path.open("w") as fp:
-            fp.write(orjson.dumps(records).decode("utf-8"))
+        write_bytes(event_path, meteorjson.dumps(records))
 
         # Send Event
         directory = str(work_dir.relative_to(self.data_path))
@@ -497,7 +497,7 @@ class Connector(Trigger, MetricsMixin, ABC):
                 result_event = event.model_dump_json()
 
             elif isinstance(event, dict):
-                result_event = orjson.dumps(event).decode("utf-8")
+                result_event = meteorjson.dumps(event).decode("utf-8")
 
             event_len = len(result_event)
 

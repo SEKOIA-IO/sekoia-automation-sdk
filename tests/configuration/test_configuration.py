@@ -34,7 +34,7 @@ def test_get_configuration_fission(app, monkeypatch):
     ):
         # Use a test request context to simulate a Flask request
         # Get the configuration
-        config = get_configuration(fission_mode=True)
+        config = get_configuration()
 
         # Assert it's a FissionConfiguration
         assert isinstance(config, FissionConfiguration)

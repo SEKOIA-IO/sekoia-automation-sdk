@@ -3,7 +3,7 @@ from collections.abc import Generator
 from datetime import datetime
 from unittest.mock import Mock, PropertyMock, patch
 
-import orjson
+import meteorjson
 import pytest
 import requests
 from tenacity import Retrying, stop_after_attempt, wait_none
@@ -180,19 +180,19 @@ def test_push_event_to_intake_custom_url(
 ):
     assert test_connector.configuration.intake_server is None
 
-    url = "https://fra2.app.sekoia.io/v1/intake-http/batch"
+    url = "https://intake.fra2.sekoia.io/api/v1/intake-http/batch"
     batch_mock = mocked_trigger_logs.post(
         url, json={"event_ids": ["001"]}, additional_matcher=match_events("foo")
     )
     # With trailing slash
     with (config_storage / "intake_url").open("w") as f:
-        f.write("https://fra2.app.sekoia.io/v1/intake-http/")
+        f.write("https://intake.fra2.sekoia.io/api/v1/intake-http/")
     test_connector.push_events_to_intakes(["foo"])
     assert batch_mock.call_count == 1
 
     # Without trailing slash
     with (config_storage / "intake_url").open("w") as f:
-        f.write("https://fra2.app.sekoia.io/v1/intake-http")
+        f.write("https://intake.fra2.sekoia.io/api/v1/intake-http")
     mocked_trigger_logs.reset_mock()
     test_connector.push_events_to_intakes(["foo"])
     assert batch_mock.call_count == 1
@@ -201,13 +201,13 @@ def test_push_event_to_intake_custom_url(
 def test_push_event_to_intake_custom_url_configuration(
     test_connector, mocked_trigger_logs
 ):
-    url = "https://fra2.app.sekoia.io/v1/intake-http/batch"
+    url = "https://intake.fra2.sekoia.io/api/v1/intake-http/batch"
     batch_mock = mocked_trigger_logs.post(
         url, json={"event_ids": ["001"]}, additional_matcher=match_events("foo")
     )
 
     test_connector.configuration.intake_server = (
-        "https://fra2.app.sekoia.io/v1/intake-http"
+        "https://intake.fra2.sekoia.io/api/v1/intake-http"
     )
     test_connector.push_events_to_intakes(["foo"])
     assert batch_mock.call_count == 1
@@ -714,7 +714,7 @@ INVALID_INTAKE_KEY_RESULT = {
     [
         # The batch API describes the result of each event
         (
-            orjson.dumps(
+            meteorjson.dumps(
                 {
                     "event_ids": [],
                     "errors": True,

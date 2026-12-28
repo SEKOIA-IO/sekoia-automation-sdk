@@ -145,7 +145,7 @@ class MetricsMixin:
 
         Args:
             intake_key: str
-            reason: str: The HTTP status of the intake, or `error` without one
+            reason: str: The HTTP status of the intake, else `error`
             count: int
         """
         if self.undelivered_events_counter:

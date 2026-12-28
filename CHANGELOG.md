@@ -9,38 +9,143 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Connectors count the events the intake did not accept in the
+  `undelivered_events` metric. Its `reason` label is the HTTP status of the
+  intake, or `error` without one.
+
+### Changed
+
+- The `forwarded_events` metric counts the events the intake accepted, instead
+  of every event collected, also when a push of `AsyncConnector` fails after
+  the intake accepted other batches.
+- Connectors log each failed attempt to push events as a warning. `Connector`
+  used to log only the last one, after one hour. The HTTP errors of the intake
+  are logged locally and sent to the logs API, rate limited, but no longer
+  reported to Sentry.
+- The message of `IntakePushError` is now `The intake answered HTTP <status>:
+  <reason>`, without the chunk and the attempt, which are in the local logs. The
+  class moved to `sekoia_automation.exceptions` and can still be imported from
+  `sekoia_automation.aio.connector`.
+
+### Fixed
+
+- `Connector` no longer retries for one hour a push of events the intake rejects
+  for good: only connection errors, timeouts, HTTP 408, 422, 429 and 5xx are
+  retried, as `AsyncConnector` does. The other HTTP errors end the push at once,
+  with the response of the intake in the logs.
+- `Connector` and `AsyncConnector` retry a 422 for 10 minutes instead of one
+  hour, the time the intake takes to know the key of a new intake. Once the key
+  was rejected that long, the next 422 are not retried until the intake accepts
+  events again.
+
+## 1.32.2 - 2026-12-23
+
+### Changed
+
+- The test suite runs about twice as fast, mainly because a test no longer
+  leaves its Sentry client active for the next ones.
+
+### Fixed
+
+- `synchronize-library --check-image-on-registry` requires the module image
+  only for modules with actions, triggers or connectors, the only ones that run
+  in it. A module made only of its manifest, which has no image, no longer fails
+  with `Image ... not available on registry`.
+
+## 1.32.1 - 2026-12-20
+
+### Changed
+
+- `Action.execute()` no longer sets up the object storage before the action
+  starts: `data_path` sets it up on first use. An action that reads and writes
+  no file reports itself running about 0.2 to 0.5 s sooner, as it no longer
+  creates an S3 client and checks the bucket. A storage that cannot be reached
+  now fails the action after it reported itself running, with the same error
+  and logs as before.
+
+## 1.32.0 - 2026-12-16
+
+### Added
+
+- `AsyncConnector.close_session()` closes the intake session and forgets it
+  with the rate limiter, so that modules no longer reset `_session` and
+  `_rate_limiter` themselves.
+
+### Fixed
+
+- `AsyncConnector` creates a new intake session and rate limiter when the event
+  loop changes or the session is closed. A connector run again on a new loop,
+  e.g. by `asyncio.run()` after an error, no longer fails each push with
+  `RuntimeError: Event loop is closed`.
+- `AsyncConnector` waits between two attempts of a push without blocking the
+  event loop, stops retrying once the connector is stopped, even during the
+  wait between two attempts, and retries only
+  connection errors, timeouts and HTTP 408, 422, 429 and 5xx. Other errors,
+  such as the other HTTP 4xx, fail on the first attempt. An override of
+  `_retry()` still sets the stop and wait strategies. A failed attempt on a
+  connection error or a timeout is logged as a warning, which is sent to the
+  logs API with the next batch instead of at once with a blocking request.
+- When a chunk of a push fails, `AsyncConnector` cancels the other chunks still
+  being sent before raising the error.
+- `AsyncConnector` refreshes the time of the last events, which the health
+  check relies on, only after a successful push of at least one chunk. A
+  connector whose pushes all fail is now reported unhealthy and restarted.
+- After a failed run, `AsyncConnector.async_run()` waits 5 seconds before the
+  next one when the connector has no frequency, instead of running again at
+  once. This wait, like the one of `frequency`, ends as soon as the connector
+  is stopped, so that `close_session()` and `on_shutdown()` run before the end
+  of the shutdown grace period.
+
+## 1.31.0 - 2026-12-15
+
+### Changed
+
+- `PersistentJSON` writes its file on leaving the context manager only when the
+  data changed, instead of on every use, including read-only ones. A file that
+  is only read keeps its last-modified date: an S3 lifecycle rule expiring
+  objects by age would now expire a checkpoint that stays unchanged.
+- Files of up to 50 MB written to S3 by `PersistentJSON`, `write`,
+  `Action.json_result` and connectors' events are sent with a single PutObject
+  request instead of a multipart upload of three requests. Like `S3Path.open()`,
+  it applies the arguments registered with `register_configuration_parameter`
+  (e.g. `ServerSideEncryption`).
+
+## 1.30.1 - 2026-12-14
+
+### Changed
+
+- `get_configuration()` detects Fission itself (with `Settings().fission_enabled`)
+  and no longer takes a `fission_mode` argument.
+
+### Fixed
+
+- On Fission, the actions read and write their files on the S3 storage given in
+  the request instead of the local disk of the pod.
+
+## 1.30.0 - 2026-12-12
+
+### Added
+
 - `sync-library` synchronizes the HWL documents of a module: the YAML files of
   `hwl/connections`, `hwl/tables` and `hwl/dialects` become the whole set of
   documents of the module on Symphony, so the documents removed from the module
   are deleted. Where Symphony has no HWL runtime to validate them, or does not
   support HWL documents, the documents are left as they are, with a warning, and
   the rest of the module is still synchronized.
-- Connectors count the events the intake did not accept in the
-  `undelivered_events` metric, labelled with the HTTP status of the intake.
 
 ### Changed
 
+- Replace `orjson`, which has unpatched critical vulnerabilities, with
+  `meteorjson[orjson]`, the Trail of Bits fork that keeps the orjson API and
+  adds the security fixes. The `orjson` extra installs a shim, so packages that
+  import `orjson` use `meteorjson` too.
 - HWL actions move from `action_*.yml` files at the root of a module to
   `hwl/actions/<name>.yml`, where `<name>` is made of lowercase letters, digits
   and underscores. Their Docker parameters are their path in the module (e.g.
   `hwl/actions/get_track.yml`). `sync-library` fails on a module that still has
   HWL actions at its root, or on any other file or symbolic link in `hwl`.
 
-### Fixed
-
-- Connectors no longer retry for one hour a push of events the intake rejects
-  for good: only the connection errors, timeouts, 408, 429 and 5xx are retried,
-  and the other HTTP errors end the push at once, with the response of the
-  intake in the logs. A 422 is retried for 10 minutes, the time the intake takes
-  to know the key of a new intake; once the key was rejected that long, the next
-  422 are no longer retried until the intake accepts events again
-- Async connectors wait between two attempts without blocking the event loop
-- Connectors log each failed attempt to push events, instead of only the last
-  one after one hour. The errors of the intake are logged locally and sent to
-  the API, rate limited, but no longer reported to Sentry
-- The `forwarded_events` metric counts the events the intake accepted, instead
-  of every event collected, also when the push of a next batch fails
-
+## 1.29.1 - 2026-12-07
 
 ### Changed
 

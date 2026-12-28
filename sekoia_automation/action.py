@@ -9,7 +9,7 @@ from traceback import format_exc
 from typing import Any
 from uuid import uuid4
 
-import orjson
+import meteorjson
 import requests
 import sentry_sdk
 from aiohttp import BasicAuth
@@ -30,9 +30,9 @@ from sekoia_automation.exceptions import (
     SendEventError,
 )
 from sekoia_automation.module import LogLevelStr, Module, ModuleItem
-from sekoia_automation.storage import UPLOAD_CHUNK_SIZE
+from sekoia_automation.storage import write_bytes
 from sekoia_automation.typing import SupportedAuthentications
-from sekoia_automation.utils import chunks, returns
+from sekoia_automation.utils import returns
 
 
 class ActionLogHandler(logging.StreamHandler):
@@ -102,7 +102,8 @@ class Action(ModuleItem):
     def execute(self) -> None:
         try:
             try:
-                self._ensure_data_path_set()
+                # The storage is set up on first use of `data_path`: most actions
+                # read and write no file, and the setup takes a third of a second
                 self.set_task_as_running()
                 self._results = self.run(self.arguments)
             except Exception:
@@ -169,7 +170,7 @@ class Action(ModuleItem):
                 raise MissingActionArgumentFileError(filepath)
 
             with filepath.open("r") as f:
-                return orjson.loads(f.read().encode("utf-8"))
+                return meteorjson.loads(f.read().encode("utf-8"))
         else:
             if required:
                 raise MissingActionArgumentError(name)
@@ -184,11 +185,7 @@ class Action(ModuleItem):
         if self._result_as_file:
             filename = f"{name}-{uuid4()}.json"
 
-            filepath = self.data_path / filename
-            with filepath.open("wb") as f:
-                data = orjson.dumps(value)
-                for chunk in chunks(data, UPLOAD_CHUNK_SIZE):
-                    f.write(chunk)
+            write_bytes(self.data_path / filename, meteorjson.dumps(value))
 
             return {f"{name}_path": filename}
         else:
@@ -216,7 +213,7 @@ class Action(ModuleItem):
             # Make sure results are valid
             if isinstance(self._results, dict):
                 try:
-                    orjson.dumps(self._results)
+                    meteorjson.dumps(self._results)
                     return
                 except Exception:
                     sentry_sdk.capture_exception()
@@ -226,7 +223,7 @@ class Action(ModuleItem):
                 for result in self._results:
                     if isinstance(result, dict):
                         try:
-                            orjson.dumps(result)
+                            meteorjson.dumps(result)
                         except Exception:
                             sentry_sdk.capture_exception()
                 return

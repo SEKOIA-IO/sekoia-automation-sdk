@@ -51,10 +51,14 @@ class AssetConnectorRateLimitError(AutomationSDKError):
 class IntakePushError(AutomationSDKError, RuntimeError):
     """Raised when the intake answers an HTTP error to a push of events."""
 
-    def __init__(self, message: str, status_code: int, body: str = ""):
+    def __init__(self, message: str, status: int, body: str = ""):
         super().__init__(message)
-        self.status_code = status_code
+        self.status = status
         self.body = body
+
+    def __str__(self) -> str:
+        # Only the message, without the name of the class
+        return RuntimeError.__str__(self)
 
 
 class EnvironmentRuntimeError(AutomationSDKError):

@@ -373,10 +373,10 @@ class SyncLibrary:
         hwl_documents = module_files.load_hwl_documents(module_path)
 
         if self.registry_check:
-            # The image of the module is not built if it only has HWL files
-            needs_module_image = bool(triggers or connectors or actions) or not (
-                hwl_actions or hwl_documents
-            )
+            # Only actions, triggers and connectors run in the module image:
+            # it is not built for a module made only of HWL files or of its
+            # manifest
+            needs_module_image = bool(triggers or connectors or actions)
             if needs_module_image and not self.check_image_on_registry(
                 docker_name, module_info["version"]
             ):

@@ -180,6 +180,11 @@ def stop_sentry():
     yield
     client = sentry_sdk.get_client()
     client.close(timeout=2.0)
+    # A closed client stays active: it would still serialize every exception
+    # captured by the next tests. Remove it, so that they run without Sentry.
+    sentry_sdk.get_global_scope().set_client(None)
+    Module._sentry_client = None
+    Module._sentry_options = None
 
 
 @pytest.fixture(autouse=True)

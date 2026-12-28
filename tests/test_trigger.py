@@ -2,6 +2,8 @@ import datetime
 import json
 import time
 from datetime import UTC, timedelta
+from functools import partialmethod
+from http.server import HTTPServer
 from pathlib import Path
 from typing import ClassVar
 from unittest.mock import PropertyMock, mock_open, patch
@@ -650,7 +652,14 @@ def test_apply_node_secrets_noop_without_resolved_secrets():
 @pytest.fixture()
 def monitored_trigger():
     trigger = DummyTrigger()
-    trigger.start_monitoring()
+    # The liveness server checks for a shutdown request every 0.5 seconds by
+    # default: check more often, so that stopping it does not slow down the tests
+    with patch.object(
+        HTTPServer,
+        "serve_forever",
+        partialmethod(HTTPServer.serve_forever, poll_interval=0.01),
+    ):
+        trigger.start_monitoring()
     try:
         yield trigger
     finally:

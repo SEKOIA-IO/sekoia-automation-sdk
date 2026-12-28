@@ -68,7 +68,7 @@ class Module:
         self._trigger_configuration_uuid: str | None = None
         self._connector_configuration_uuid: str | None = None
         self._name = None
-        self._config = get_configuration(self._settings.fission_enabled)
+        self._config = get_configuration()
 
         self.init_sentry()
 
@@ -410,7 +410,7 @@ class ModuleItem(ABC):
     def _ensure_data_path_set(self):
         if not self._data_path:
             try:
-                self._data_path = get_data_path()
+                self._data_path = get_data_path(self.module._config)
             except Exception as e:
                 if (
                     isinstance(e, ClientError)

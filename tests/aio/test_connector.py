@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from datetime import datetime
 from posixpath import join as urljoin
 from unittest.mock import AsyncMock, Mock, PropertyMock, patch
@@ -1432,6 +1433,32 @@ async def test_async_push_events_counts_the_chunks_when_the_push_is_cancelled(
             await push
 
     async_connector.put_forwarded_events.assert_not_called()
+    async_connector.put_undelivered_events.assert_called_once_with(
+        intake_key="", reason="cancelled", count=2
+    )
+
+
+@pytest.mark.asyncio
+async def test_async_push_events_counts_the_chunks_cancelled_before_the_session(
+    async_connector: DummyAsyncConnector,
+):
+    """The push can be cancelled while it waits for the rate limiter."""
+    async_connector.put_undelivered_events = Mock()
+    waiting = asyncio.Event()
+
+    @asynccontextmanager
+    async def session():
+        waiting.set()
+        await asyncio.sleep(60)
+        yield
+
+    with patch.object(async_connector, "session", session):
+        push = asyncio.create_task(async_connector.push_data_to_intakes(["a", "b"]))
+        await waiting.wait()
+        push.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await push
+
     async_connector.put_undelivered_events.assert_called_once_with(
         intake_key="", reason="cancelled", count=2
     )

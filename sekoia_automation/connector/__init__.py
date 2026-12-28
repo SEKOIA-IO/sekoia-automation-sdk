@@ -16,7 +16,7 @@ import requests
 import sentry_sdk
 from pydantic import BaseModel
 from requests import Response
-from sentry_sdk.integrations.logging import ignore_logger
+from sentry_sdk.integrations import logging as sentry_logging
 from tenacity import Retrying, stop_after_delay, wait_exponential
 
 from sekoia_automation.configuration.exception import MissingConfigurationError
@@ -37,7 +37,10 @@ EventType: TypeAlias = dict[str, Any] | str | BaseModel
 # Logger of the errors of the intake. The logging integration of Sentry, which some
 # versions of its SDK enable by default, would otherwise report each of them.
 intake_logger = logging.getLogger("sekoia_automation.connector.intake")
-ignore_logger(intake_logger.name)
+sentry_logging.ignore_logger(intake_logger.name)
+if hasattr(sentry_logging, "ignore_logger_for_events"):
+    # Since sentry-sdk 3, `ignore_logger` is only about the logs sent to Sentry
+    sentry_logging.ignore_logger_for_events(intake_logger.name)
 
 # HTTP statuses of the intake, besides 5xx, on which a push may succeed later
 RETRYABLE_INTAKE_STATUSES = frozenset({408, 429})

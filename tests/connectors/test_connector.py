@@ -720,7 +720,7 @@ def test_push_events_errors_of_the_intake_are_ignored_by_the_logging_integration
     with sentry_sdk.isolation_scope() as scope:
         client = sentry_sdk.Client(
             dsn="https://key@sentry.invalid/1",
-            integrations=[LoggingIntegration()],
+            integrations=[LoggingIntegration(event_level=logging.ERROR)],
             before_send=lambda event, _hint: events.append(event),
         )
         scope.set_client(client)

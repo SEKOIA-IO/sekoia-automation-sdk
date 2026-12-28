@@ -16,7 +16,7 @@ import botocore.exceptions
 import sentry_sdk
 from cachetools import TLRUCache
 from pydantic import BaseModel
-from requests import HTTPError
+from requests import HTTPError, Timeout
 from tenacity import (
     RetryCallState,
     retry,
@@ -119,10 +119,12 @@ class Trigger(ModuleItem):
         self._critical_log_sent = False
         self._rate_limited_logs = TLRUCache(4096, self.log_ttl)
         # Logs waiting to be sent. `log()` can run in any thread, or in a signal handler
-        # that interrupted it: this list is not protected by a lock but only modified
-        # in place, by atomic operations.
+        # that interrupted it: it appends to this list without a lock, atomically.
         self._logs: list[dict] = []
         self._logs_dropped = 0
+        # Held to remove logs from the list, or put them back. Never during a request,
+        # and `log()` never waits for it. Reentrant, for a signal handler.
+        self._logs_queue_lock = RLock()
         # Held during a request to the logs API, so never acquire it in `log()`
         self._logs_send_lock = RLock()
         # Set once the trigger exits, with the time at which it stops sending logs
@@ -324,6 +326,7 @@ class Trigger(ModuleItem):
             self._stop_event.wait(self._STOP_EVENT_WAIT)
 
     def execute(self) -> None:
+        self._logs_flushing.clear()
         try:
             self._ensure_data_path_set()
             # Always restart the trigger, except if the error seems to be unrecoverable
@@ -519,13 +522,33 @@ class Trigger(ModuleItem):
             self._logs_timer.wake()
 
     def _drop_oldest_logs(self) -> None:
-        while len(self._logs) > self._LOGS_MAX_QUEUE_SIZE:
-            try:
-                self._logs.pop(0)
-            except IndexError:  # pragma: no cover
-                # Another thread emptied the list in the meantime
-                return
-            self._logs_dropped += 1
+        """
+        Drop the oldest logs beyond the limit, except the critical one: it is only sent
+        once, and the platform relies on it to stop the trigger.
+        """
+        if not self._logs_queue_lock.acquire(blocking=False):
+            # Another thread is already dropping logs, or taking them to send them: the
+            # few logs beyond the limit are dropped by the next call
+            return
+        try:
+            while len(self._logs) > self._LOGS_MAX_QUEUE_SIZE:
+                self._logs.pop(1 if self._logs[0]["level"] == "critical" else 0)
+                self._logs_dropped += 1
+        finally:
+            self._logs_queue_lock.release()
+
+    def _logs_request_timeout(self) -> float:
+        """
+        Time given to a request to the logs API, limited to the one left on exit
+
+        Raises:
+            Timeout: There is no time left
+        """
+        if not self._logs_flushing.is_set():
+            return 30
+        if (remaining := self._logs_flush_remaining_time()) <= 0:
+            raise Timeout("No time left to send the last logs")
+        return min(30, remaining)
 
     @retry(
         reraise=True,
@@ -541,18 +564,14 @@ class Trigger(ModuleItem):
         Send the queued logs in the calling thread, with retries: this can take minutes.
         """
         with self._logs_send_lock:
-            # Take the logs one by one, so we won't lose logs added in the meantime
-            logs: list[dict] = []
-            for _ in range(len(self._logs)):
-                try:
-                    logs.append(self._logs.pop(0))
-                except IndexError:  # pragma: no cover
-                    # `log()` dropped the oldest logs in the meantime
-                    break
+            with self._logs_queue_lock:
+                # Only remove the logs taken: others may be added in the meantime
+                logs = self._logs[:]
+                del self._logs[: len(logs)]
+                dropped = self._logs_dropped
             if not logs:
                 return
 
-            dropped = self._logs_dropped
             payload = logs
             if dropped:
                 notice = {
@@ -567,15 +586,17 @@ class Trigger(ModuleItem):
                     self.logs_url,
                     json={"logs": payload},
                     headers=self._headers,
-                    timeout=30,
+                    timeout=self._logs_request_timeout(),
                 )
                 response.raise_for_status()
             except Exception:
                 # If the request failed, we put the logs back before the newer ones
-                self._logs[:0] = logs
-                self._drop_oldest_logs()
+                with self._logs_queue_lock:
+                    self._logs[:0] = logs
+                    self._drop_oldest_logs()
                 raise
-            self._logs_dropped -= dropped
+            with self._logs_queue_lock:
+                self._logs_dropped -= dropped
 
     @abstractmethod
     def run(self) -> None:

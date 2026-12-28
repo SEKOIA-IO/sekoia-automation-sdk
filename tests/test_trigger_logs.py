@@ -226,6 +226,82 @@ def test_logs_put_back_do_not_exceed_the_limit(trigger, logs_api, no_retry_wait)
     assert trigger._logs_dropped == 2
 
 
+def test_critical_log_is_never_dropped(trigger, logs_api, no_retry_wait):
+    """It is only sent once, and the platform relies on it to stop the trigger"""
+    trigger._LOGS_MAX_QUEUE_SIZE = 3
+    logs_api.failing = True
+    trigger.log("0", "info")
+    trigger.log("critical", "critical")
+    for i in range(1, 5):
+        trigger.log(str(i), "info")
+    assert trigger._logs_timer.flush(TIMEOUT)
+
+    assert [log["message"] for log in trigger._logs] == ["critical", "3", "4"]
+    assert trigger._logs_dropped == 3
+
+
+def test_each_log_is_kept_or_counted_as_dropped_with_many_threads(trigger, logs_api):
+    trigger._LOGS_MAX_QUEUE_SIZE = 20
+    trigger._rate_limited_logs = {}
+    # Many logs are added while the first request hangs
+    logs_api.up.clear()
+    trigger.log("first", "error")
+    assert logs_api.called.wait(TIMEOUT)
+
+    def log(name):
+        for i in range(500):
+            trigger.log(f"{name}-{i}", "info")
+
+    threads = [threading.Thread(target=log, args=(n,)) for n in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    trigger._drop_oldest_logs()
+    assert len(trigger._logs) == 20
+    assert trigger._logs_dropped == 8 * 500 - 20
+
+
+def test_log_never_waits_for_the_lock_of_the_queue(trigger):
+    trigger._LOGS_MAX_QUEUE_SIZE = 1
+    with trigger._logs_queue_lock:
+        thread = threading.Thread(
+            target=lambda: [trigger.log(str(i), "info") for i in range(3)], daemon=True
+        )
+        thread.start()
+        thread.join(TIMEOUT)
+        assert not thread.is_alive()
+    # The limit applies again from the next log
+    trigger.log("3", "info")
+    assert [log["message"] for log in trigger._logs] == ["3"]
+
+
+@pytest.mark.parametrize("remaining, expected", [(4, 4), (60, 30)])
+def test_request_timeout_fits_in_the_time_left(trigger, logs_api, remaining, expected):
+    with (
+        patch.object(trigger, "_logs_flush_remaining_time", return_value=remaining),
+        patch.object(trigger._api_session, "post") as post,
+    ):
+        trigger._logs_flushing.set()
+        trigger.log("message", "info")
+        trigger._send_logs_to_api()
+
+    assert post.call_args.kwargs["timeout"] == expected
+
+
+def test_no_request_once_the_time_left_is_over(trigger, logs_api):
+    trigger._logs_flushing.set()
+    trigger._logs_flush_deadline = time.monotonic() - 1
+    trigger.log("message", "info")
+
+    with pytest.raises(requests.Timeout):
+        trigger._send_logs_to_api()
+
+    assert not logs_api.called.is_set()
+    assert [log["message"] for log in trigger._logs] == ["message"]
+
+
 def test_no_log_lost_nor_sent_twice_with_many_threads(trigger, logs_api):
     trigger._LOGS_MAX_QUEUE_SIZE = 10_000
     # The cache of the rate limit is not what is tested here

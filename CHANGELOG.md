@@ -16,7 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   raises when that API is unavailable. A test that checks the request made by
   `log("...", "error")` must wait for it.
 - At most 1000 logs are kept while the logs API is unavailable. Beyond, the
-  oldest are dropped, and a warning gives their number once it is back.
+  oldest are dropped, except a critical one, and a warning gives their number
+  once it is back.
 
 ### Fixed
 

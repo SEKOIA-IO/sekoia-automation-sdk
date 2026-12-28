@@ -683,7 +683,8 @@ def test_push_events_errors_of_the_intake_are_not_reported_to_sentry(
         "(2 events, response: Bad request)",
     )
 
-    # The API gets the messages
+    # The API gets the messages, once the ones still queued or being sent are sent
+    test_connector._send_logs_to_api()
     api_logs = [
         (log["level"], log["message"])
         for request in mocked_trigger_logs.request_history

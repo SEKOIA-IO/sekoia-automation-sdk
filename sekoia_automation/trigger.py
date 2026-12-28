@@ -1,5 +1,6 @@
 import json
 import signal
+import time
 from abc import abstractmethod
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -7,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from functools import cached_property
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event, RLock, Thread
 from typing import Any, ClassVar
 from uuid import uuid4
 
@@ -16,7 +17,14 @@ import sentry_sdk
 from cachetools import TLRUCache
 from pydantic import BaseModel
 from requests import HTTPError
-from tenacity import retry, stop_after_attempt, wait_exponential
+from tenacity import (
+    RetryCallState,
+    retry,
+    stop_after_attempt,
+    stop_any,
+    wait_exponential,
+)
+from tenacity.stop import stop_base
 
 from sekoia_automation.exceptions import (
     InvalidDirectoryError,
@@ -37,6 +45,31 @@ from sekoia_automation.utils import (
 SCALABILITY_LABEL_NAMES = ("scalable_horizontally", "scalable_vertically")
 
 
+def _wait_before_logs_retry(retry_state: RetryCallState) -> None:
+    """Wait before the next attempt to send logs, less if the trigger is exiting."""
+    trigger: Trigger = retry_state.args[0]
+    seconds = retry_state.next_action.sleep if retry_state.next_action else 0
+    if trigger._logs_flushing.is_set():
+        time.sleep(min(seconds, trigger._logs_flush_remaining_time()))
+    else:
+        trigger._logs_flushing.wait(seconds)
+
+
+def _no_sleep(_seconds: float) -> None:
+    """Replace the sleep of tenacity when `before_sleep` already waits."""
+
+
+class _LogsFlushExpired(stop_base):
+    """Stop the retries once the time given to the last logs is over."""
+
+    def __call__(self, retry_state: RetryCallState) -> bool:
+        trigger: Trigger = retry_state.args[0]
+        return (
+            trigger._logs_flushing.is_set()
+            and trigger._logs_flush_remaining_time() <= 0
+        )
+
+
 class Trigger(ModuleItem):
     configuration_model: BaseModel | None = None
 
@@ -54,6 +87,11 @@ class Trigger(ModuleItem):
 
     LOGS_MAX_BATCH_SIZE = 50
     LOGS_MAX_DELTA = 5  # seconds
+    # Logs kept while the logs API is unavailable. Beyond, the oldest are dropped.
+    _LOGS_MAX_QUEUE_SIZE = 1000
+    # Time given to the last logs to be sent when the trigger exits, in seconds.
+    # Must fit, with `on_shutdown()`, in the grace period of Kubernetes (30 seconds).
+    _LOGS_FLUSH_TIMEOUT = 10
 
     # Rate limit in seconds for logs
     LOGS_RATE_LIMIT: ClassVar[dict[str, int]] = {
@@ -80,9 +118,21 @@ class Trigger(ModuleItem):
         self._stop_event = Event()
         self._critical_log_sent = False
         self._rate_limited_logs = TLRUCache(4096, self.log_ttl)
+        # Logs waiting to be sent. `log()` can run in any thread, or in a signal handler
+        # that interrupted it: this list is not protected by a lock but only modified
+        # in place, by atomic operations.
         self._logs: list[dict] = []
+        self._logs_dropped = 0
+        # Held during a request to the logs API, so never acquire it in `log()`
+        self._logs_send_lock = RLock()
+        # Set once the trigger exits, with the time at which it stops sending logs
+        self._logs_flushing = Event()
+        self._logs_flush_deadline = 0.0
 
-        self._logs_timer = RepeatedTimer(self.LOGS_MAX_DELTA, self._send_logs_to_api)
+        # Look the method up at each call, as it can be replaced on the instance
+        self._logs_timer = RepeatedTimer(
+            self.LOGS_MAX_DELTA, lambda: self._send_logs_to_api()
+        )
 
         # Register signal to terminate thread
         signal.signal(signal.SIGINT, self.stop)
@@ -274,24 +324,38 @@ class Trigger(ModuleItem):
             self._stop_event.wait(self._STOP_EVENT_WAIT)
 
     def execute(self) -> None:
-        self._ensure_data_path_set()
-        # Always restart the trigger, except if the error seems to be unrecoverable
-        self._secrets, self._node_secrets = self._get_secrets_from_server()
-        self.module.set_secrets(self._secrets)
-        self._apply_node_secrets()
-        self._logs_timer.start()
         try:
+            self._ensure_data_path_set()
+            # Always restart the trigger, except if the error seems to be unrecoverable
+            self._secrets, self._node_secrets = self._get_secrets_from_server()
+            self.module.set_secrets(self._secrets)
+            self._apply_node_secrets()
+            self._logs_timer.start()
             while not self._stop_event.is_set():
                 try:
                     self._execute_once()
                 except Exception:  # pragma: no cover
                     # Exception are handled in `_execute_once` but in case
                     # an error occurred while handling an error we catch everything
-                    # i.e. An error occurred while sending logs to Sekoia.io
                     pass
         finally:
             # Send remaining logs if any
-            self._send_logs_to_api()
+            self._flush_logs()
+
+    def _flush_logs(self) -> None:
+        """
+        Send the remaining logs before the trigger exits, for a limited time.
+
+        The thread of the timer sends them, as it may already be sending some.
+        """
+        self._logs_timer.stop()
+        self._logs_flush_deadline = time.monotonic() + self._LOGS_FLUSH_TIMEOUT
+        self._logs_flushing.set()
+        if not self._logs_timer.flush(self._LOGS_FLUSH_TIMEOUT) or self._logs:
+            self._logger.warning("Some logs could not be sent before exiting")
+
+    def _logs_flush_remaining_time(self) -> float:
+        return max(0.0, self._logs_flush_deadline - time.monotonic())
 
     def heartbeat(self):
         """
@@ -417,6 +481,12 @@ class Trigger(ModuleItem):
         return now + ttu
 
     def log(self, message: str, level: LogLevelStr = "info", *args, **kwargs) -> None:
+        """
+        Log a message and queue it for the logs API.
+
+        Never waits for that API: a background thread sends the logs, at once for an
+        error, a critical log or a full batch.
+        """
         if level == "critical" and self._critical_log_sent:
             #  Prevent sending multiple critical errors
             level = "error"
@@ -437,37 +507,75 @@ class Trigger(ModuleItem):
                 "message": message,
             }
         )
-        if (
-            level in ["error", "critical"]  # Don't wait for error or critical logs
-            or len(self._logs) >= self.LOGS_MAX_BATCH_SIZE  # batch is full
-        ):
-            self._send_logs_to_api()
+        self._drop_oldest_logs()
 
         if level == "critical":
             self._critical_log_sent = True
 
+        if (
+            level in ["error", "critical"]  # Don't wait for error or critical logs
+            or len(self._logs) >= self.LOGS_MAX_BATCH_SIZE  # batch is full
+        ):
+            self._logs_timer.wake()
+
+    def _drop_oldest_logs(self) -> None:
+        while len(self._logs) > self._LOGS_MAX_QUEUE_SIZE:
+            try:
+                self._logs.pop(0)
+            except IndexError:  # pragma: no cover
+                # Another thread emptied the list in the meantime
+                return
+            self._logs_dropped += 1
+
     @retry(
         reraise=True,
         wait=wait_exponential(max=10),
-        stop=stop_after_attempt(10),
+        stop=stop_any(stop_after_attempt(10), _LogsFlushExpired()),
+        # Wait in `before_sleep`, which unlike `sleep` knows the trigger
+        before_sleep=_wait_before_logs_retry,
+        sleep=_no_sleep,
         retry_error_callback=capture_retry_error,
     )
     def _send_logs_to_api(self):
-        if not self._logs:
-            return
-        # Clear self._logs, so we won't lose logs that are added while sending
-        logs = self._logs
-        self._logs = []
-        try:
-            data = {"logs": logs}
-            response = self._api_session.post(
-                self.logs_url, json=data, headers=self._headers, timeout=30
-            )
-            response.raise_for_status()
-        except Exception:
-            # If the request failed, we add the logs back to the list
-            self._logs.extend(logs)
-            raise
+        """
+        Send the queued logs in the calling thread, with retries: this can take minutes.
+        """
+        with self._logs_send_lock:
+            # Take the logs one by one, so we won't lose logs added in the meantime
+            logs: list[dict] = []
+            for _ in range(len(self._logs)):
+                try:
+                    logs.append(self._logs.pop(0))
+                except IndexError:  # pragma: no cover
+                    # `log()` dropped the oldest logs in the meantime
+                    break
+            if not logs:
+                return
+
+            dropped = self._logs_dropped
+            payload = logs
+            if dropped:
+                notice = {
+                    "date": logs[0]["date"],
+                    "level": "warning",
+                    "message": f"{dropped} older logs were dropped "
+                    "because they could not be sent",
+                }
+                payload = [notice, *logs]
+            try:
+                response = self._api_session.post(
+                    self.logs_url,
+                    json={"logs": payload},
+                    headers=self._headers,
+                    timeout=30,
+                )
+                response.raise_for_status()
+            except Exception:
+                # If the request failed, we put the logs back before the newer ones
+                self._logs[:0] = logs
+                self._drop_oldest_logs()
+                raise
+            self._logs_dropped -= dropped
 
     @abstractmethod
     def run(self) -> None:

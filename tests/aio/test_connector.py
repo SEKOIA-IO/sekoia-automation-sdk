@@ -34,6 +34,7 @@ from sekoia_automation.aio.connector import (
     IntakePushError,
     is_transient_push_error,
 )
+from tests.utils import batch_response
 
 
 def _batch_requests_count(mocked_responses: aioresponses, url: str) -> int:
@@ -1462,3 +1463,421 @@ async def test_async_push_events_counts_the_chunks_cancelled_before_the_session(
     async_connector.put_undelivered_events.assert_called_once_with(
         intake_key="", reason="cancelled", count=2
     )
+
+
+TOO_LARGE = (413, "INCOMING_MESSAGE_TOO_LARGE")
+INTERNAL_ERROR = (500, "INTERNAL_ERROR")
+
+
+def _pushed_events(mocked_responses: aioresponses, url: str) -> list[list[str]]:
+    """The events of each request sent to the batch API of the intake"""
+    return [
+        call.kwargs["json"]["jsons"]
+        for call in mocked_responses.requests.get(("POST", URL(url)), [])
+    ]
+
+
+@pytest.fixture
+def metrics(async_connector: DummyAsyncConnector) -> DummyAsyncConnector:
+    """Record the metrics of the connector about the events pushed"""
+    async_connector.put_forwarded_events = Mock()
+    async_connector.put_discarded_events = Mock()
+    async_connector.put_undelivered_events = Mock()
+    return async_connector
+
+
+@pytest.mark.asyncio
+async def test_async_push_events_sends_again_only_the_events_refused_for_now(
+    metrics: DummyAsyncConnector,
+):
+    url = metrics._batchapi_url
+
+    with aioresponses() as mocked_responses:
+        mocked_responses.post(
+            url,
+            status=202,
+            payload=batch_response(
+                (200, "id-a"), INTERNAL_ERROR, TOO_LARGE, (200, "id-d"), (500, "")
+            ),
+        )
+        mocked_responses.post(
+            url, status=202, payload=batch_response(INTERNAL_ERROR, (200, "id-e"))
+        )
+        mocked_responses.post(url, status=202, payload=batch_response((200, "id-b")))
+
+        result = await metrics.push_data_to_intakes(["a", "b", "c", "d", "e"])
+
+    assert _pushed_events(mocked_responses, url) == [
+        ["a", "b", "c", "d", "e"],
+        ["b", "e"],
+        ["b"],
+    ]
+    # In the order of the events, not of the responses
+    assert result == ["id-a", "id-b", "id-d", "id-e"]
+    metrics.put_discarded_events.assert_called_once_with(intake_key="", count=1)
+    metrics.put_undelivered_events.assert_not_called()
+    # Counted by the caller, from the ids
+    metrics.put_forwarded_events.assert_not_called()
+    metrics.log.assert_any_call(
+        message="The intake refused events, which are discarded: "
+        "HTTP 413 INCOMING_MESSAGE_TOO_LARGE",
+        level="warning",
+        propagate=False,
+    )
+
+
+@pytest.mark.asyncio
+async def test_async_next_run_counts_each_event_once_when_the_retries_stop(
+    metrics: DummyAsyncConnector,
+):
+    url = metrics._batchapi_url
+    metrics.set_events([["a", "b", "c", "d"]])
+
+    with aioresponses() as mocked_responses:
+        mocked_responses.post(
+            url,
+            status=202,
+            payload=batch_response(
+                (200, "id-a"), TOO_LARGE, INTERNAL_ERROR, INTERNAL_ERROR
+            ),
+        )
+        mocked_responses.post(
+            url, status=202, payload=batch_response((200, "id-c"), INTERNAL_ERROR)
+        )
+        mocked_responses.post(
+            url, status=500, payload=batch_response(INTERNAL_ERROR), repeat=True
+        )
+
+        with pytest.raises(IntakePushError) as exc_info:
+            await metrics.async_next_run()
+
+    assert exc_info.value.status == 500
+    # The retry policy of the fixture stops after 5 attempts, resends included
+    assert _pushed_events(mocked_responses, url) == [
+        ["a", "b", "c", "d"],
+        ["c", "d"],
+        ["d"],
+        ["d"],
+        ["d"],
+    ]
+    # The accepted events of the failed push, then the previous pushes: none
+    assert [
+        call.kwargs["count"] for call in metrics.put_forwarded_events.mock_calls
+    ] == [
+        2,
+        0,
+    ]
+    metrics.put_discarded_events.assert_called_once_with(intake_key="", count=1)
+    metrics.put_undelivered_events.assert_called_once_with(
+        intake_key="", reason="500", count=1
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [
+        {"exception": ClientConnectionError("Connection refused")},
+        {"status": 503, "body": "Unavailable"},
+    ],
+)
+async def test_async_push_events_continues_after_a_failed_resend(
+    metrics: DummyAsyncConnector, failure: dict
+):
+    url = metrics._batchapi_url
+
+    with aioresponses() as mocked_responses:
+        mocked_responses.post(
+            url, status=202, payload=batch_response((200, "id-a"), INTERNAL_ERROR)
+        )
+        mocked_responses.post(url, **failure)
+        mocked_responses.post(url, status=202, payload=batch_response((200, "id-b")))
+
+        result = await metrics.push_data_to_intakes(["a", "b"])
+
+    assert _pushed_events(mocked_responses, url) == [["a", "b"], ["b"], ["b"]]
+    assert result == ["id-a", "id-b"]
+    metrics.put_undelivered_events.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure,error,reason,expected_requests",
+    [
+        (
+            {"exception": ClientConnectionError("Connection refused")},
+            ClientConnectionError,
+            "error",
+            5,
+        ),
+        # Neither a definitive error nor a response that is not JSON is retried
+        ({"status": 400, "body": "Bad request"}, IntakePushError, "400", 2),
+        (
+            {"status": 200, "body": "OK", "content_type": "text/plain"},
+            ContentTypeError,
+            "error",
+            2,
+        ),
+    ],
+)
+async def test_async_push_events_counts_the_accepted_events_when_the_resend_fails(
+    metrics: DummyAsyncConnector,
+    failure: dict,
+    error: type[Exception],
+    reason: str,
+    expected_requests: int,
+):
+    url = metrics._batchapi_url
+
+    with aioresponses() as mocked_responses:
+        mocked_responses.post(
+            url, status=202, payload=batch_response((200, "id-a"), INTERNAL_ERROR)
+        )
+        mocked_responses.post(url, repeat=True, **failure)
+
+        with pytest.raises(error):
+            await metrics.push_data_to_intakes(["a", "b"])
+
+    assert _batch_requests_count(mocked_responses, url) == expected_requests
+    metrics.put_forwarded_events.assert_called_once_with(intake_key="", count=1)
+    metrics.put_undelivered_events.assert_called_once_with(
+        intake_key="", reason=reason, count=1
+    )
+
+
+@pytest.mark.asyncio
+async def test_async_push_events_stop_during_the_wait_before_a_resend(
+    metrics: DummyAsyncConnector,
+):
+    metrics._retry = lambda: Retrying(
+        reraise=True, stop=stop_after_attempt(1000), wait=wait_fixed(60)
+    )
+    url = metrics._batchapi_url
+    loop = asyncio.get_running_loop()
+
+    def answer(url, **kwargs) -> CallbackResult:
+        loop.call_later(0.05, metrics._stop_event.set)
+        return CallbackResult(
+            status=202, payload=batch_response((200, "id-a"), INTERNAL_ERROR)
+        )
+
+    with aioresponses() as mocked_responses, patch("time.sleep") as blocking_sleep:
+        mocked_responses.post(url, callback=answer, repeat=True)
+
+        started = loop.time()
+        with pytest.raises(IntakePushError, match="HTTP 500 INTERNAL_ERROR"):
+            await metrics.push_data_to_intakes(["a", "b"])
+
+    assert loop.time() - started < 2
+    blocking_sleep.assert_not_called()
+    assert _batch_requests_count(mocked_responses, url) == 1
+    metrics.put_forwarded_events.assert_called_once_with(intake_key="", count=1)
+    metrics.put_undelivered_events.assert_called_once_with(
+        intake_key="", reason="500", count=1
+    )
+
+
+@pytest.mark.asyncio
+async def test_async_push_events_counts_a_partially_accepted_chunk_when_cancelled(
+    metrics: DummyAsyncConnector,
+):
+    """Only the events still pending of a cancelled chunk are undelivered."""
+    url = metrics._batchapi_url
+    resent = asyncio.Event()
+
+    async def answer(url, **kwargs) -> CallbackResult:
+        if len(kwargs["json"]["jsons"]) == 1:
+            resent.set()
+            await asyncio.sleep(60)
+        return CallbackResult(
+            status=202,
+            payload=batch_response((200, "id-a"), INTERNAL_ERROR, TOO_LARGE),
+        )
+
+    with aioresponses() as mocked_responses:
+        mocked_responses.post(url, callback=answer, repeat=True)
+        push = asyncio.create_task(metrics.push_data_to_intakes(["a", "b", "c"]))
+        await resent.wait()
+        push.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await push
+
+    metrics.put_forwarded_events.assert_called_once_with(intake_key="", count=1)
+    metrics.put_discarded_events.assert_called_once_with(intake_key="", count=1)
+    metrics.put_undelivered_events.assert_called_once_with(
+        intake_key="", reason="cancelled", count=1
+    )
+
+
+@pytest.mark.asyncio
+async def test_async_push_events_all_refused_discards_only_the_too_large_ones(
+    metrics: DummyAsyncConnector,
+):
+    url = metrics._batchapi_url
+
+    with aioresponses() as mocked_responses:
+        mocked_responses.post(
+            url, status=500, payload=batch_response(TOO_LARGE, INTERNAL_ERROR)
+        )
+        mocked_responses.post(url, status=202, payload=batch_response((200, "id-b")))
+
+        assert await metrics.push_data_to_intakes(["a", "b"]) == ["id-b"]
+
+    assert _pushed_events(mocked_responses, url) == [["a", "b"], ["b"]]
+    metrics.put_discarded_events.assert_called_once_with(intake_key="", count=1)
+    metrics.put_undelivered_events.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_async_push_events_all_refused_retries_the_ones_that_are_not_too_large(
+    metrics: DummyAsyncConnector,
+):
+    """The highest status, 413, is the one of the discarded event"""
+    url = metrics._batchapi_url
+
+    with aioresponses() as mocked_responses:
+        mocked_responses.post(
+            url, status=413, payload=batch_response(TOO_LARGE, (408, "TIMEOUT"))
+        )
+        mocked_responses.post(url, status=202, payload=batch_response((200, "id-b")))
+
+        assert await metrics.push_data_to_intakes(["a", "b"]) == ["id-b"]
+
+    assert _pushed_events(mocked_responses, url) == [["a", "b"], ["b"]]
+    metrics.put_discarded_events.assert_called_once_with(intake_key="", count=1)
+    metrics.put_undelivered_events.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_async_push_events_raises_on_a_rejected_key_in_an_accepted_batch(
+    metrics: DummyAsyncConnector,
+):
+    """A 422 is about the intake key: the event is undelivered, not discarded"""
+    metrics.intake_key_propagation_delay = 0
+    url = metrics._batchapi_url
+
+    with aioresponses() as mocked_responses:
+        mocked_responses.post(
+            url,
+            status=202,
+            payload=batch_response((200, "id-a"), (422, "INVALID_INTAKE_KEY")),
+        )
+
+        with pytest.raises(IntakePushError) as error:
+            await metrics.push_data_to_intakes(["a", "b"])
+
+    assert error.value.status == 422
+    assert _pushed_events(mocked_responses, url) == [["a", "b"]]
+    metrics.put_discarded_events.assert_not_called()
+    metrics.put_forwarded_events.assert_called_once_with(intake_key="", count=1)
+    metrics.put_undelivered_events.assert_called_once_with(
+        intake_key="", reason="422", count=1
+    )
+
+
+@pytest.mark.asyncio
+async def test_async_push_events_all_too_large_does_not_raise(
+    metrics: DummyAsyncConnector,
+):
+    """Otherwise, the connector would fetch and push the same events forever."""
+    url = metrics._batchapi_url
+
+    with aioresponses() as mocked_responses:
+        mocked_responses.post(
+            url, status=413, payload=batch_response(TOO_LARGE, TOO_LARGE)
+        )
+
+        assert await metrics.push_data_to_intakes(["a", "b"]) == []
+
+    metrics.put_discarded_events.assert_called_once_with(intake_key="", count=2)
+    metrics.put_undelivered_events.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response",
+    [
+        {"event_ids": ["id-a"]},
+        {"event_ids": ["id-a"], "results": "results"},
+        {"event_ids": ["id-a"], "results": [{"status": 500}]},
+        {"event_ids": ["id-a"], "results": [{"status": 500}, {"status": 500}]},
+        {"event_ids": ["id-a"], "results": [{"status": 200}, None]},
+    ],
+)
+async def test_async_push_events_malformed_results_never_sent_again(
+    metrics: DummyAsyncConnector, response: dict
+):
+    url = metrics._batchapi_url
+
+    with aioresponses() as mocked_responses:
+        mocked_responses.post(url, status=202, payload=response, repeat=True)
+
+        assert await metrics.push_data_to_intakes(["a", "b"]) == ["id-a"]
+
+    assert _batch_requests_count(mocked_responses, url) == 1
+    metrics.put_discarded_events.assert_not_called()
+    metrics.put_undelivered_events.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_async_push_events_resends_share_the_time_budget_of_the_push(
+    metrics: DummyAsyncConnector,
+):
+    """The resends end one hour after the first attempt, not after the first refusal."""
+    del metrics._retry
+    url = metrics._batchapi_url
+    clock = [0.0]
+
+    async def wait(seconds: float) -> None:
+        clock[0] += seconds
+
+    def answer(url, **kwargs) -> CallbackResult:
+        nb_events = len(kwargs["json"]["jsons"])
+        if nb_events == 2 and clock[0] < 1800:
+            return CallbackResult(status=503, body="Unavailable")
+        accepted = [(200, "id")] if nb_events > 1 else []
+        return CallbackResult(
+            status=202, payload=batch_response(*accepted, INTERNAL_ERROR)
+        )
+
+    with (
+        aioresponses() as mocked_responses,
+        patch.object(metrics, "_wait_unless_stopped", side_effect=wait),
+        patch("time.monotonic", side_effect=lambda: clock[0]),
+    ):
+        mocked_responses.post(url, callback=answer, repeat=True)
+
+        with pytest.raises(IntakePushError):
+            await metrics.push_data_to_intakes(["a", "b"])
+
+    # As for a push the intake refuses as a whole
+    assert _batch_requests_count(mocked_responses, url) == 364
+    assert clock[0] == 3605
+    metrics.put_forwarded_events.assert_called_once_with(intake_key="", count=1)
+
+
+@pytest.mark.asyncio
+async def test_async_push_events_sizes_in_bytes(metrics: DummyAsyncConnector):
+    url = metrics._batchapi_url
+
+    def answer(url, **kwargs) -> CallbackResult:
+        events = kwargs["json"]["jsons"]
+        return CallbackResult(
+            status=202, payload=batch_response(*[(200, event) for event in events])
+        )
+
+    with (
+        aioresponses() as mocked_responses,
+        patch("sekoia_automation.connector.CHUNK_BYTES_MAX_SIZE", 8),
+    ):
+        mocked_responses.post(url, callback=answer, repeat=True)
+
+        # The first event has 200,008 characters, but 400,008 bytes
+        result = await metrics.push_data_to_intakes(
+            [{"m": "é" * 200000}, "éé", "éé", "a"]
+        )
+
+    assert result == ["éé", "éé", "a"]
+    assert sorted(_pushed_events(mocked_responses, url)) == [["a"], ["éé", "éé"]]
+    metrics.put_discarded_events.assert_called_once_with(intake_key="", count=1)

@@ -1023,6 +1023,25 @@ def test_push_events_rejected_intake_key_is_not_a_discard(metrics, mocked_trigge
     assert metrics._intake_key_rejected is True
 
 
+def test_push_events_rejected_intake_key_is_not_a_discard_in_an_accepted_batch(
+    metrics, mocked_trigger_logs
+):
+    metrics.intake_key_propagation_delay = 0
+    mocked_trigger_logs.post(
+        BATCH_URL,
+        status_code=202,
+        json=batch_response((200, "id-a"), (422, "INVALID_INTAKE_KEY")),
+    )
+
+    assert metrics.push_events_to_intakes(["a", "b"], sync=True) == ["id-a"]
+
+    assert len(_batch_requests(mocked_trigger_logs)) == 1
+    metrics.put_discarded_events.assert_not_called()
+    metrics.put_undelivered_events.assert_called_once_with(
+        intake_key="", reason="422", count=1
+    )
+
+
 REFUSED = {"status": 500, "error": {"code": "INTERNAL_ERROR"}}
 MALFORMED_RESULTS = [
     None,

@@ -341,10 +341,16 @@ class Connector(Trigger, MetricsMixin, ABC):
             started_at: float: The `time.monotonic()` of the first attempt of the push
 
         Returns:
-            IntakePushError | None: The error to retry if some events are still pending
+            IntakePushError | None: The error if some events are still pending
         """
         refusals = self._settle_events(
-            push, payload, lambda status: self._is_retryable_status(status, started_at)
+            push,
+            payload,
+            # A 422 is about the intake key: once it is not retried anymore, the event
+            # is undelivered, not refused for good
+            lambda status: (
+                status == 422 or self._is_retryable_status(status, started_at)
+            ),
         )
         if refusals is None:
             # Never send events again on a guess: the intake would duplicate them

@@ -1750,6 +1750,33 @@ async def test_async_push_events_all_refused_retries_the_ones_that_are_not_too_l
 
 
 @pytest.mark.asyncio
+async def test_async_push_events_raises_on_a_rejected_key_in_an_accepted_batch(
+    metrics: DummyAsyncConnector,
+):
+    """A 422 is about the intake key: the event is undelivered, not discarded"""
+    metrics.intake_key_propagation_delay = 0
+    url = metrics._batchapi_url
+
+    with aioresponses() as mocked_responses:
+        mocked_responses.post(
+            url,
+            status=202,
+            payload=batch_response((200, "id-a"), (422, "INVALID_INTAKE_KEY")),
+        )
+
+        with pytest.raises(IntakePushError) as error:
+            await metrics.push_data_to_intakes(["a", "b"])
+
+    assert error.value.status == 422
+    assert _pushed_events(mocked_responses, url) == [["a", "b"]]
+    metrics.put_discarded_events.assert_not_called()
+    metrics.put_forwarded_events.assert_called_once_with(intake_key="", count=1)
+    metrics.put_undelivered_events.assert_called_once_with(
+        intake_key="", reason="422", count=1
+    )
+
+
+@pytest.mark.asyncio
 async def test_async_push_events_all_too_large_does_not_raise(
     metrics: DummyAsyncConnector,
 ):

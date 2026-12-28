@@ -24,8 +24,8 @@ from sekoia_automation.connector import (
     Connector,
     DefaultConnectorConfiguration,
     EventType,
-    intake_push_error,
 )
+from sekoia_automation.connector.batch import ChunkPush
 from sekoia_automation.exceptions import IntakePushError
 from sekoia_automation.module import Module
 
@@ -186,13 +186,13 @@ class AsyncConnector(Connector, ABC):
             await asyncio.sleep(min(remaining, STOP_POLL_INTERVAL))
 
     async def _async_post_chunk(
-        self, session: ClientSession, url: str, chunk_index: int, request_body: dict
-    ) -> dict:
+        self, session: ClientSession, url: str, chunk_index: int, push: ChunkPush
+    ) -> None:
         """
         Post a chunk of events to the intake, retrying the errors that may not last
 
-        Returns:
-            dict: The successful response of the intake
+        Each attempt only sends the events still pending. All the attempts share the
+        same retry policy, whether the intake refused the whole batch or some events.
 
         Raises:
             IntakePushError: The intake answered a definitive error, or kept
@@ -201,7 +201,6 @@ class AsyncConnector(Connector, ABC):
                 its response is not JSON
         """
         started_at = time.monotonic()
-        result: dict = {}
         last_error: Exception | None = None
         definitive_error: IntakePushError | None = None
 
@@ -220,14 +219,18 @@ class AsyncConnector(Connector, ABC):
                     async with session.post(
                         url,
                         headers={"User-Agent": self._connector_user_agent},
-                        json=request_body,
+                        json=self._batch_request_body(push),
                     ) as response:
                         if response.status < 300:
-                            result = await response.json()
-                        else:
-                            error = intake_push_error(
-                                response.status, await response.text()
+                            error = self._on_batch_accepted(
+                                push, await response.json(), started_at
                             )
+                        else:
+                            error = self._on_batch_refused(
+                                push, response.status, await response.text()
+                            )
+
+                        if error is not None:
                             if self._is_retryable_status(error.status, started_at):
                                 raise error
 
@@ -249,10 +252,13 @@ class AsyncConnector(Connector, ABC):
             self._on_intake_key_rejected(definitive_error.status, started_at)
             raise definitive_error
 
-        return result
-
     async def _async_send_chunk(
-        self, session: ClientSession, url: str, chunk_index: int, chunk: list[str]
+        self,
+        session: ClientSession,
+        url: str,
+        chunk_index: int,
+        chunk: list[str],
+        push: ChunkPush | None = None,
     ) -> list[str]:
         """
         Send one chunk of events to intakes
@@ -262,32 +268,29 @@ class AsyncConnector(Connector, ABC):
             url: str
             chunk_index: int
             chunk: list[str]
+            push: ChunkPush | None: The progress of the push of the chunk, for a caller
+                that needs the ids of the accepted events even if the push fails
 
         Returns:
             list[str]: The ids of the events the intake accepted
 
         Raises:
-            IntakePushError: The intake did not accept the events
+            IntakePushError: The intake did not accept all the events, besides the ones
+                it refuses for good, which are discarded
         """
-        request_body = {
-            "intake_key": self.configuration.intake_key,
-            "jsons": chunk,
-        }
+        if push is None:
+            push = ChunkPush(chunk)
 
         try:
-            result = await self._async_post_chunk(
-                session, url, chunk_index, request_body
-            )
-            events_ids: list[str] = result.get("event_ids", [])
+            await self._async_post_chunk(session, url, chunk_index, push)
         except IntakePushError as ex:
-            self._on_push_failed(len(chunk), ex.status)
+            self._on_push_failed(push.nb_pending, ex.status)
             raise
         except Exception:
-            self._on_push_failed(len(chunk))
+            self._on_push_failed(push.nb_pending)
             raise
 
-        self._on_push_accepted()
-        return events_ids
+        return push.event_ids
 
     @property
     def _batchapi_url(self):
@@ -304,10 +307,13 @@ class AsyncConnector(Connector, ABC):
         is raised. The time of the last events, which the health check relies on,
         only moves once at least one chunk is sent and all of them are.
 
-        The caller gets no ids when a chunk fails: the events of the chunks the intake
-        accepted are then counted here in the `forwarded_events` metric. The ones of
-        the cancelled chunks are counted as undelivered, although the intake may have
-        received a chunk cancelled before its response.
+        The intake may accept only some events of a chunk: the ones that may be accepted
+        later are sent again, the ones refused for good are discarded without error.
+
+        The caller gets no ids when a chunk fails: the events the intake accepted, in
+        any chunk, are then counted here in the `forwarded_events` metric. The other
+        ones of the cancelled chunks are counted as undelivered, although the intake may
+        have received a chunk cancelled before its response.
 
         Args:
             events: list[str]
@@ -321,12 +327,13 @@ class AsyncConnector(Connector, ABC):
         if not chunks:
             return result_ids
 
+        pushes = [ChunkPush(chunk) for chunk in chunks]
         semaphore = asyncio.Semaphore(self.max_concurrency_tasks)
 
         async def send(session: ClientSession, index: int, chunk: list) -> list[str]:
             async with semaphore:
                 return await self._async_send_chunk(
-                    session, self._batchapi_url, index, chunk
+                    session, self._batchapi_url, index, chunk, pushes[index]
                 )
 
         async with self.session() as session:
@@ -340,7 +347,7 @@ class AsyncConnector(Connector, ABC):
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
-                self._account_for_failed_push(chunks, tasks)
+                self._account_for_failed_push(pushes, tasks)
                 raise
 
         for ids in results:
@@ -351,20 +358,20 @@ class AsyncConnector(Connector, ABC):
         return result_ids
 
     def _account_for_failed_push(
-        self, chunks: list[list], tasks: list[asyncio.Task[list[str]]]
+        self, pushes: list[ChunkPush], tasks: list[asyncio.Task[list[str]]]
     ) -> None:
         """
-        Count the events of the chunks accepted or cancelled when a push fails.
+        Count the events accepted or cancelled when a push fails.
 
-        The failed chunks are already counted by `_async_send_chunk`. It cannot count
-        the cancelled ones: a task cancelled before it starts never runs.
+        The events of the failed chunks the intake did not accept are already counted by
+        `_async_send_chunk`. It cannot count the cancelled ones: a task cancelled before
+        it starts never runs.
         """
         nb_accepted = 0
-        for chunk, task in zip(chunks, tasks, strict=True):
-            if task.cancelled():
-                self._on_push_failed(len(chunk), "cancelled")
-            elif task.exception() is None:
-                nb_accepted += len(task.result())
+        for push, task in zip(pushes, tasks, strict=True):
+            nb_accepted += len(push.event_ids)
+            if task.cancelled() and push.nb_pending:
+                self._on_push_failed(push.nb_pending, "cancelled")
 
         if nb_accepted:
             self.put_forwarded_events(

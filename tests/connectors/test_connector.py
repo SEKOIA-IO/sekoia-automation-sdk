@@ -17,7 +17,7 @@ from sekoia_automation.constants import CHUNK_BYTES_MAX_SIZE, EVENT_BYTES_MAX_SI
 from sekoia_automation.exceptions import TriggerConfigurationError
 from sekoia_automation.module import Module
 from sekoia_automation.trigger import Trigger
-from tests.utils import match_events
+from tests.utils import batch_response, match_events
 
 EVENTS = ["foo", "bar"]
 
@@ -745,3 +745,377 @@ INVALID_INTAKE_KEY_RESULT = {
 )
 def test_describe_intake_response(text, expected):
     assert describe_intake_response(text) == expected
+
+
+BATCH_URL = "https://intake.sekoia.io/batch"
+TOO_LARGE = (413, "INCOMING_MESSAGE_TOO_LARGE")
+INTERNAL_ERROR = (500, "INTERNAL_ERROR")
+
+
+def _pushed_events(requests_mocker) -> list[list[str]]:
+    """The events of each request sent to the batch API of the intake"""
+    return [request.json()["jsons"] for request in _batch_requests(requests_mocker)]
+
+
+@pytest.fixture
+def metrics(test_connector):
+    """Record the metrics of the connector about the events pushed"""
+    test_connector.put_discarded_events = Mock()
+    test_connector.put_undelivered_events = Mock()
+    return test_connector
+
+
+def test_push_events_sends_again_only_the_events_refused_for_now(
+    metrics, mocked_trigger_logs
+):
+    mocked_trigger_logs.post(
+        BATCH_URL,
+        [
+            {
+                "status_code": 202,
+                "json": batch_response(
+                    (200, "id-a"), INTERNAL_ERROR, TOO_LARGE, (200, "id-d"), (500, "")
+                ),
+            },
+            {"status_code": 202, "json": batch_response(INTERNAL_ERROR, (200, "id-e"))},
+            {"status_code": 202, "json": batch_response((200, "id-b"))},
+        ],
+    )
+
+    result = metrics.push_events_to_intakes(["a", "b", "c", "d", "e"], sync=True)
+
+    assert _pushed_events(mocked_trigger_logs) == [
+        ["a", "b", "c", "d", "e"],
+        ["b", "e"],
+        ["b"],
+    ]
+    # In the order of the events, not of the responses
+    assert result == ["id-a", "id-b", "id-d", "id-e"]
+    metrics.put_discarded_events.assert_called_once_with(intake_key="", count=1)
+    metrics.put_undelivered_events.assert_not_called()
+    metrics.log_exception.assert_not_called()
+    metrics.log.assert_any_call(
+        message="The intake refused events, which are discarded: "
+        "HTTP 413 INCOMING_MESSAGE_TOO_LARGE",
+        level="warning",
+        propagate=False,
+    )
+    metrics.log.assert_any_call(
+        message="Failed to push events to the intake, retrying: "
+        "The intake refused some events of a batch: HTTP 500 INTERNAL_ERROR",
+        level="warning",
+        propagate=False,
+    )
+
+
+def test_push_events_keeps_the_accepted_ids_when_the_retries_stop(
+    metrics, mocked_trigger_logs
+):
+    mocked_trigger_logs.post(
+        BATCH_URL,
+        [
+            {"json": batch_response((200, "id-a"), INTERNAL_ERROR, INTERNAL_ERROR)},
+            # All the events are refused: the intake answers their highest status
+            {
+                "status_code": 500,
+                "json": batch_response(INTERNAL_ERROR, INTERNAL_ERROR),
+            },
+        ],
+    )
+
+    result = metrics.push_events_to_intakes(["a", "b", "c"], sync=True)
+
+    # The retry policy of the fixture stops after 3 attempts, resends included
+    assert _pushed_events(mocked_trigger_logs) == [
+        ["a", "b", "c"],
+        ["b", "c"],
+        ["b", "c"],
+    ]
+    assert result == ["id-a"]
+    metrics.put_undelivered_events.assert_called_once_with(
+        intake_key="", reason="500", count=2
+    )
+    metrics.put_discarded_events.assert_not_called()
+    assert metrics.log.mock_calls[-1].kwargs["level"] == "error"
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        {"exc": requests.ConnectionError("Connection refused")},
+        {"status_code": 503, "text": "Unavailable"},
+    ],
+)
+def test_push_events_continues_after_a_failed_resend(
+    metrics, mocked_trigger_logs, failure
+):
+    mocked_trigger_logs.post(
+        BATCH_URL,
+        [
+            {"json": batch_response((200, "id-a"), INTERNAL_ERROR)},
+            failure,
+            {"json": batch_response((200, "id-b"))},
+        ],
+    )
+
+    result = metrics.push_events_to_intakes(["a", "b"], sync=True)
+
+    assert _pushed_events(mocked_trigger_logs) == [["a", "b"], ["b"], ["b"]]
+    assert result == ["id-a", "id-b"]
+    metrics.put_undelivered_events.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "failure,reason,expected_requests",
+    [
+        ({"exc": requests.ConnectionError("Connection refused")}, "error", 3),
+        ({"status_code": 503, "text": "Unavailable"}, "503", 3),
+        # Neither a definitive error nor a response that is not JSON is retried
+        ({"status_code": 400, "text": "Bad request"}, "400", 2),
+        ({"status_code": 200, "text": "OK"}, "error", 2),
+    ],
+)
+def test_push_events_keeps_the_accepted_ids_when_the_resend_fails(
+    metrics, mocked_trigger_logs, failure, reason, expected_requests
+):
+    mocked_trigger_logs.post(
+        BATCH_URL,
+        [{"json": batch_response((200, "id-a"), INTERNAL_ERROR)}, failure],
+    )
+
+    assert metrics.push_events_to_intakes(["a", "b"], sync=True) == ["id-a"]
+
+    assert len(_batch_requests(mocked_trigger_logs)) == expected_requests
+    metrics.put_undelivered_events.assert_called_once_with(
+        intake_key="", reason=reason, count=1
+    )
+
+
+def test_push_events_all_refused_discards_only_the_too_large_ones(
+    metrics, mocked_trigger_logs
+):
+    """The highest status, 500, would otherwise have the 413 retried for one hour"""
+    mocked_trigger_logs.post(
+        BATCH_URL,
+        [
+            {"status_code": 500, "json": batch_response(TOO_LARGE, INTERNAL_ERROR)},
+            {"status_code": 202, "json": batch_response((200, "id-b"))},
+        ],
+    )
+
+    assert metrics.push_events_to_intakes(["a", "b"], sync=True) == ["id-b"]
+
+    assert _pushed_events(mocked_trigger_logs) == [["a", "b"], ["b"]]
+    metrics.put_discarded_events.assert_called_once_with(intake_key="", count=1)
+    metrics.put_undelivered_events.assert_not_called()
+
+
+def test_push_events_all_too_large(metrics, mocked_trigger_logs):
+    mocked_trigger_logs.post(
+        BATCH_URL, status_code=413, json=batch_response(TOO_LARGE, TOO_LARGE)
+    )
+
+    assert metrics.push_events_to_intakes(["a", "b"], sync=True) == []
+
+    assert len(_batch_requests(mocked_trigger_logs)) == 1
+    metrics.put_discarded_events.assert_called_once_with(intake_key="", count=2)
+    metrics.put_undelivered_events.assert_not_called()
+
+
+def test_push_events_rejected_intake_key_is_not_a_discard(metrics, mocked_trigger_logs):
+    """A 422 is about the intake key: the events stay undelivered"""
+    metrics.intake_key_propagation_delay = 0
+    refusal = (422, "INVALID_INTAKE_KEY")
+    mocked_trigger_logs.post(
+        BATCH_URL, status_code=422, json=batch_response(refusal, refusal)
+    )
+
+    assert metrics.push_events_to_intakes(["a", "b"], sync=True) == []
+
+    metrics.put_discarded_events.assert_not_called()
+    metrics.put_undelivered_events.assert_called_once_with(
+        intake_key="", reason="422", count=2
+    )
+    assert metrics._intake_key_rejected is True
+
+
+REFUSED = {"status": 500, "error": {"code": "INTERNAL_ERROR"}}
+MALFORMED_RESULTS = [
+    None,
+    "results",
+    {},
+    [],
+    [REFUSED],
+    [REFUSED, REFUSED, REFUSED],
+    ["accepted", REFUSED],
+    [{"data": {"id": "id-a"}}, REFUSED],
+    [{"status": "200"}, REFUSED],
+    [{"status": True}, REFUSED],
+    # Not consistent with the only id in `event_ids`
+    [REFUSED, REFUSED],
+    [{"status": 200}, {"status": 200}],
+]
+
+
+@pytest.mark.parametrize("results", MALFORMED_RESULTS)
+def test_push_events_malformed_results_never_sent_again(
+    metrics, mocked_trigger_logs, results
+):
+    mocked_trigger_logs.post(
+        BATCH_URL, status_code=202, json={"event_ids": ["id-a"], "results": results}
+    )
+
+    assert metrics.push_events_to_intakes(["a", "b"], sync=True) == ["id-a"]
+
+    assert len(_batch_requests(mocked_trigger_logs)) == 1
+    metrics.put_discarded_events.assert_not_called()
+    metrics.put_undelivered_events.assert_not_called()
+
+
+def test_push_events_malformed_results_of_a_resend(metrics, mocked_trigger_logs):
+    mocked_trigger_logs.post(
+        BATCH_URL,
+        [
+            {"json": batch_response(INTERNAL_ERROR, (200, "id-b"))},
+            {"json": {"event_ids": ["id-a"]}},
+        ],
+    )
+
+    result = metrics.push_events_to_intakes(["a", "b"], sync=True)
+
+    assert sorted(result) == ["id-a", "id-b"]
+    assert _pushed_events(mocked_trigger_logs) == [["a", "b"], ["a"]]
+
+
+def test_push_events_response_is_not_an_object(metrics, mocked_trigger_logs):
+    mocked_trigger_logs.post(BATCH_URL, status_code=202, json=["id-a"])
+
+    assert metrics.push_events_to_intakes(["a", "b"], sync=True) == []
+
+    assert len(_batch_requests(mocked_trigger_logs)) == 1
+    metrics.put_undelivered_events.assert_called_once_with(
+        intake_key="", reason="error", count=2
+    )
+
+
+def test_push_events_retry_policy_that_does_not_raise(metrics, mocked_trigger_logs):
+    """An override of `_retry()` may give up without raising"""
+    metrics._retry = lambda: Retrying(
+        stop=stop_after_attempt(2),
+        wait=wait_none(),
+        retry_error_callback=lambda state: None,
+    )
+    mocked_trigger_logs.post(
+        BATCH_URL,
+        [
+            {"json": batch_response((200, "id-a"), INTERNAL_ERROR)},
+            {"json": batch_response(INTERNAL_ERROR), "status_code": 500},
+        ],
+    )
+
+    assert metrics.push_events_to_intakes(["a", "b"], sync=True) == ["id-a"]
+
+    metrics.put_undelivered_events.assert_called_once_with(
+        intake_key="", reason="500", count=1
+    )
+
+
+def test_push_events_resends_share_the_time_budget_of_the_push(
+    metrics, mocked_trigger_logs
+):
+    """The resends end one hour after the first attempt, not after the first refusal"""
+    del metrics._retry
+    clock = [0.0]
+
+    def sleep(seconds: float) -> None:
+        clock[0] += seconds
+
+    def answer(request, context) -> dict:
+        nb_events = len(request.json()["jsons"])
+        if nb_events == 3 and clock[0] < 1800:
+            context.status_code = 503
+            return {}
+        # One more event is accepted, as long as some others remain
+        accepted = [(200, "id")] if nb_events > 1 else []
+        refused = [INTERNAL_ERROR] * (nb_events - len(accepted))
+        return batch_response(*accepted, *refused)
+
+    mocked_trigger_logs.post(BATCH_URL, json=answer)
+
+    with (
+        patch("tenacity.nap.time.sleep", side_effect=sleep),
+        patch("time.monotonic", side_effect=lambda: clock[0]),
+    ):
+        result = metrics.push_events_to_intakes(["a", "b", "c"], sync=True)
+
+    assert result == ["id", "id"]
+    # As for a push the intake refuses as a whole
+    assert len(_batch_requests(mocked_trigger_logs)) == 364
+    assert clock[0] == 3605
+
+
+def test_next_run_counts_each_event_of_a_partially_accepted_batch_once(
+    metrics, mocked_trigger_logs
+):
+    metrics.put_forwarded_events = Mock()
+    metrics.set_events([["a", "b", "c", "d"]])
+    mocked_trigger_logs.post(
+        BATCH_URL,
+        [
+            {
+                "json": batch_response(
+                    (200, "id-a"), TOO_LARGE, INTERNAL_ERROR, INTERNAL_ERROR
+                )
+            },
+            {"json": batch_response((200, "id-c"), INTERNAL_ERROR)},
+            {"json": batch_response(INTERNAL_ERROR), "status_code": 500},
+        ],
+    )
+
+    metrics.next_run()
+
+    metrics.put_forwarded_events.assert_called_once_with(intake_key="", count=2)
+    metrics.put_discarded_events.assert_called_once_with(intake_key="", count=1)
+    metrics.put_undelivered_events.assert_called_once_with(
+        intake_key="", reason="500", count=1
+    )
+
+
+def test_chunk_events_event_size_in_bytes(metrics):
+    # 2 bytes per character
+    largest = "é" * (EVENT_BYTES_MAX_SIZE // 2)
+
+    chunks = list(metrics._chunk_events([largest, largest + "a", "b"]))
+
+    assert chunks == [[largest, "b"]]
+    metrics.put_discarded_events.assert_called_once_with(intake_key="", count=1)
+
+
+def test_chunk_events_discards_the_event_of_the_ticket(metrics):
+    # 200,008 characters, but 400,008 bytes
+    assert list(metrics._chunk_events([{"m": "é" * 200000}])) == []
+    metrics.put_discarded_events.assert_called_once_with(intake_key="", count=1)
+
+
+def test_chunk_events_chunk_size_in_bytes(test_connector):
+    with patch("sekoia_automation.connector.CHUNK_BYTES_MAX_SIZE", 8):
+        assert list(test_connector._chunk_events(["éé", "éé", "a"])) == [
+            ["éé", "éé"],
+            ["a"],
+        ]
+        assert list(test_connector._chunk_events(["éé", "ééa"])) == [["éé"], ["ééa"]]
+
+
+def test_chunk_events_no_empty_chunk(test_connector):
+    """An event larger than a chunk is alone in its chunk, without an empty one"""
+    with patch("sekoia_automation.connector.CHUNK_BYTES_MAX_SIZE", 2):
+        chunks = list(test_connector._chunk_events(["large", "a", "large"]))
+
+    assert chunks == [["large"], ["a"], ["large"]]
+
+
+def test_push_events_lone_surrogate(test_connector, mocked_trigger_logs):
+    """A string that cannot be encoded in UTF-8 is still pushed"""
+    mocked_trigger_logs.post(BATCH_URL, json=batch_response((200, "id-a")))
+
+    assert test_connector.push_events_to_intakes(["\ud800"], sync=True) == ["id-a"]

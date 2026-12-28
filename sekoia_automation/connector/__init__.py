@@ -2,7 +2,8 @@ import logging
 import time
 import uuid
 from abc import ABC
-from collections.abc import Generator, Sequence
+from collections import Counter
+from collections.abc import Callable, Generator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import wait as wait_futures
 from datetime import UTC, datetime
@@ -19,6 +20,7 @@ from requests import Response
 from tenacity import Retrying, stop_after_delay, wait_exponential
 
 from sekoia_automation.configuration.exception import MissingConfigurationError
+from sekoia_automation.connector.batch import ChunkPush, Refusal, sort_batch_results
 from sekoia_automation.connector.metrics import MetricsMixin
 from sekoia_automation.constants import CHUNK_BYTES_MAX_SIZE, EVENT_BYTES_MAX_SIZE
 from sekoia_automation.exceptions import IntakePushError, TriggerConfigurationError
@@ -35,6 +37,10 @@ EventType: TypeAlias = dict[str, Any] | str | BaseModel
 
 # HTTP statuses of the intake, besides 5xx, on which a push may succeed later
 RETRYABLE_INTAKE_STATUSES = frozenset({408, 429})
+
+# HTTP status of the intake for an event that is too large. Unlike the other errors, it
+# is about the event itself: the rest of the batch may be accepted without it.
+EVENT_TOO_LARGE_STATUS = 413
 
 # Number of characters of an intake response kept in the logs
 INTAKE_RESPONSE_LOG_SIZE = 500
@@ -273,41 +279,172 @@ class Connector(Trigger, MetricsMixin, ABC):
             count=nb_events,
         )
 
-    def _post_chunk(self, batch_api: str, request_body: dict[str, Any]) -> Response:
+    def _settle_events(
+        self, push: ChunkPush, payload: Any, is_retryable: Callable[[int], bool]
+    ) -> list[Refusal] | None:
+        """
+        Apply the result the intake gave to each event of a batch: the accepted events
+        and the ones refused for good are not pending anymore
+
+        The events refused for good are discarded, not undelivered, and do not fail the
+        push: the connector would otherwise fetch and push them again forever.
+
+        Args:
+            push: ChunkPush
+            payload: Any: The decoded response of the intake
+            is_retryable: Callable[[int], bool]: Tell whether an event refused with this
+                status may be accepted later
+
+        Returns:
+            list[Refusal] | None: The refusals of the events still pending, or None if
+                the response does not tell the result of each event
+        """
+        results = sort_batch_results(payload, push.nb_pending, is_retryable)
+        if results is None:
+            return None
+
+        push.settle(results)
+
+        if results.discarded:
+            self.put_discarded_events(
+                intake_key=self.configuration.intake_key, count=len(results.discarded)
+            )
+            for refusal, count in Counter(results.discarded.values()).items():
+                # A warning: an error is sent at once to the API, which would block the
+                # event loop of `AsyncConnector`
+                self._log_intake(
+                    f"The intake refused events, which are discarded: {refusal}",
+                    level="warning",
+                    details=f"{count} events",
+                )
+
+        return list(results.retryable.values())
+
+    def _on_batch_accepted(
+        self, push: ChunkPush, payload: Any, started_at: float
+    ) -> IntakePushError | None:
+        """
+        Account for a successful response of the intake, which may refuse some events
+
+        Args:
+            push: ChunkPush
+            payload: Any: The decoded response of the intake
+            started_at: float: The `time.monotonic()` of the first attempt of the push
+
+        Returns:
+            IntakePushError | None: The error to retry if some events are still pending
+        """
+        refusals = self._settle_events(
+            push, payload, lambda status: self._is_retryable_status(status, started_at)
+        )
+        if refusals is None:
+            # Never send events again on a guess: the intake would duplicate them
+            push.settle_all(payload.get("event_ids") or [])
+
+        self._on_push_accepted()
+
+        if not refusals:
+            return None
+
+        reasons = ", ".join(sorted({str(refusal) for refusal in refusals}))
+        return IntakePushError(
+            f"The intake refused some events of a batch: {reasons}",
+            # As the intake does when it refuses all the events
+            status=max(refusal.status for refusal in refusals),
+            body=f"{len(refusals)} events refused",
+        )
+
+    def _on_batch_refused(
+        self, push: ChunkPush, status: int, text: str
+    ) -> IntakePushError | None:
+        """
+        Account for an HTTP error of the intake
+
+        The intake answers the highest status of the events when it refuses all of them.
+        The ones that are too large are discarded, to not be sent again with the others.
+        Any other error is about the whole push.
+
+        Args:
+            push: ChunkPush
+            status: int: The HTTP status of the intake
+            text: str: The body of the response
+
+        Returns:
+            IntakePushError | None: The error, unless no event is pending anymore
+        """
+        try:
+            payload = meteorjson.loads(text)
+        except meteorjson.JSONDecodeError:
+            payload = None
+
+        self._settle_events(
+            push, payload, lambda event_status: event_status != EVENT_TOO_LARGE_STATUS
+        )
+        return intake_push_error(status, text) if push.nb_pending else None
+
+    def _post_chunk(self, batch_api: str, push: ChunkPush) -> None:
         """
         Post a chunk of events to the intake, retrying the errors that may not last
 
-        Returns:
-            Response: The response of the intake, successful or definitive error
+        Each attempt only sends the events still pending. All the attempts share the
+        same retry policy, whether the intake refused the whole batch or some events.
 
         Raises:
-            IntakePushError: The intake kept answering an error that may not last
-            requests.RequestException: The intake could not be reached
+            IntakePushError: The intake answered a definitive error, or kept answering
+                an error that may not last
+            requests.RequestException: The intake could not be reached, or its response
+                is not JSON
         """
         started_at = time.monotonic()
+        last_error: Exception | None = None
+        definitive_error: Exception | None = None
+
         for attempt in self._retry():
             with attempt:
                 try:
                     res: Response = self._http_session.post(
                         batch_api,
-                        json=request_body,
+                        json=self._batch_request_body(push),
                         timeout=30,
                     )
-                except requests.RequestException as ex:
-                    self._log_failed_attempt(type(ex).__name__, details=str(ex))
+                except Exception as ex:
+                    if isinstance(ex, requests.RequestException):
+                        self._log_failed_attempt(type(ex).__name__, details=str(ex))
+                    last_error = ex
                     raise
 
-                if res.status_code >= 400 and self._is_retryable_status(
-                    res.status_code, started_at
-                ):
-                    error = intake_push_error(res.status_code, res.text)
-                    self._log_failed_attempt(error.args[0], details=error.body)
-                    raise error
+                error: IntakePushError | None = None
+                if res.status_code >= 400:
+                    error = self._on_batch_refused(push, res.status_code, res.text)
+                else:
+                    try:
+                        error = self._on_batch_accepted(push, res.json(), started_at)
+                    except Exception as ex:
+                        # The intake may have accepted the events: do not retry
+                        definitive_error = ex
 
-        if res.status_code >= 400:
-            self._on_intake_key_rejected(res.status_code, started_at)
+                if error is not None:
+                    if self._is_retryable_status(error.status, started_at):
+                        self._log_failed_attempt(error.args[0], details=error.body)
+                        last_error = error
+                        raise error
 
-        return res
+                    # Ends the attempts without raising, to not be retried
+                    definitive_error = error
+
+        if isinstance(definitive_error, IntakePushError):
+            self._on_intake_key_rejected(definitive_error.status, started_at)
+
+        # An override of `_retry()` may give up without raising the last error
+        failure = definitive_error or last_error
+        if push.nb_pending and failure is not None:
+            raise failure
+
+    def _batch_request_body(self, push: ChunkPush) -> dict[str, Any]:
+        return {
+            "intake_key": self.configuration.intake_key,
+            "jsons": push.pending,
+        }
 
     @cached_property
     def _http_session(self) -> requests.Session:
@@ -343,30 +480,24 @@ class Connector(Trigger, MetricsMixin, ABC):
         chunk: list[Any],
         collect_ids: dict[int, list[str]],
     ):
+        push = ChunkPush(chunk)
         try:
-            request_body: dict[str, Any] = {
-                "intake_key": self.configuration.intake_key,
-                "jsons": chunk,
-            }
-
-            res = self._post_chunk(batch_api, request_body)
-            if res.status_code >= 400:
-                raise intake_push_error(res.status_code, res.text)
-            collect_ids[chunk_index] = res.json().get("event_ids", [])
+            self._post_chunk(batch_api, push)
         except IntakePushError as ex:
-            self._on_push_failed(len(chunk), ex.status)
+            self._on_push_failed(push.nb_pending, ex.status)
             self._log_intake(
                 f"Failed to forward events: {ex.args[0]}",
                 level="error",
-                details=f"{len(chunk)} events, response: {ex.body}",
+                details=f"{push.nb_pending} events, response: {ex.body}",
             )
         except Exception as ex:
-            self._on_push_failed(len(chunk))
-            message = f"Failed to forward {len(chunk)} events"
+            self._on_push_failed(push.nb_pending)
+            message = f"Failed to forward {push.nb_pending} events"
             self.log(message=message, level="error")
             self.log_exception(ex, message=message)
-        else:
-            self._on_push_accepted()
+        finally:
+            # The intake may have accepted some events before the push failed
+            collect_ids[chunk_index] = push.event_ids
 
     @property
     def frequency(self) -> int:
@@ -480,6 +611,8 @@ class Connector(Trigger, MetricsMixin, ABC):
         """
         Group events by chunk.
 
+        The sizes are in UTF-8 bytes, as in the intake.
+
         Args:
             sequence events: Sequence: The events to group
 
@@ -500,14 +633,15 @@ class Connector(Trigger, MetricsMixin, ABC):
             elif isinstance(event, dict):
                 result_event = meteorjson.dumps(event).decode("utf-8")
 
-            event_len = len(result_event)
+            # A lone surrogate, escaped in the request, cannot be encoded otherwise
+            event_len = len(result_event.encode("utf-8", errors="surrogatepass"))
 
             if event_len > EVENT_BYTES_MAX_SIZE:
                 nb_discarded_events += 1
                 continue
 
             # if the chunk is full
-            if chunk_bytes + event_len > CHUNK_BYTES_MAX_SIZE:
+            if chunk and chunk_bytes + event_len > CHUNK_BYTES_MAX_SIZE:
                 # yield the current chunk and create a new one
                 yield chunk
                 chunk = []

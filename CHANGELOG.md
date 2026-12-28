@@ -38,6 +38,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hour, the time the intake takes to know the key of a new intake. Once the key
   was rejected that long, the next 422 are not retried until the intake accepts
   events again.
+- `Connector` and `AsyncConnector` no longer lose silently the events the intake
+  refuses in a batch it accepts. The ones refused with a status that may not last
+  (e.g. 500) are sent again, without the accepted ones, within the same retry
+  policy as the push. If they are still refused in the end, they are counted in
+  `undelivered_events`, and `AsyncConnector` raises an `IntakePushError`.
+- The events the intake refuses for good, such as the ones that are too large
+  (413), are logged and counted in `discarded_events`. They are no longer retried
+  with the other events of a batch refused as a whole, and a batch made only of
+  them no longer makes `AsyncConnector` raise an `IntakePushError`.
+- Connectors measure the size of the events and of the batches in UTF-8 bytes, as
+  the intake does, instead of characters. An event over 250,000 bytes because of
+  its non-ASCII characters is discarded before the push.
+- Connectors no longer push an empty batch before a first event larger than a
+  batch.
 
 ## 1.32.2 - 2026-12-23
 

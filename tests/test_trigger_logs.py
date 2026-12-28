@@ -7,7 +7,7 @@ import sys
 import textwrap
 import threading
 import time
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import requests
@@ -240,7 +240,9 @@ def test_critical_log_is_never_dropped(trigger, logs_api, no_retry_wait):
     assert trigger._logs_dropped == 3
 
 
-def test_each_log_is_kept_or_counted_as_dropped_with_many_threads(trigger, logs_api):
+def test_each_log_is_kept_or_counted_as_dropped_with_many_threads(
+    trigger, logs_api, no_retry_wait
+):
     trigger._LOGS_MAX_QUEUE_SIZE = 20
     trigger._rate_limited_logs = {}
     # Many logs are added while the first request hangs
@@ -258,23 +260,47 @@ def test_each_log_is_kept_or_counted_as_dropped_with_many_threads(trigger, logs_
     for thread in threads:
         thread.join()
 
-    trigger._drop_oldest_logs()
+    logs_api.failing = True
+    logs_api.up.set()
+    assert trigger._logs_timer.flush(TIMEOUT)
     assert len(trigger._logs) == 20
-    assert trigger._logs_dropped == 8 * 500 - 20
+    # With the first one
+    assert trigger._logs_dropped == 8 * 500 + 1 - 20
 
 
-def test_log_never_waits_for_the_lock_of_the_queue(trigger):
-    trigger._LOGS_MAX_QUEUE_SIZE = 1
-    with trigger._logs_queue_lock:
-        thread = threading.Thread(
-            target=lambda: [trigger.log(str(i), "info") for i in range(3)], daemon=True
-        )
-        thread.start()
-        thread.join(TIMEOUT)
-        assert not thread.is_alive()
-    # The limit applies again from the next log
-    trigger.log("3", "info")
-    assert [log["message"] for log in trigger._logs] == ["3"]
+def test_signal_handler_logging_while_a_batch_is_taken(trigger, logs_api):
+    """The handler interrupts the thread that sends the logs, with a full queue"""
+    trigger._LOGS_MAX_QUEUE_SIZE = 3
+
+    class InterruptedLogs(list):
+        """Run the handler once, between two operations on the queue"""
+
+        interrupted = False
+
+        def interrupt(self):
+            if not self.interrupted:
+                self.interrupted = True
+                trigger.log("from the handler", "info")
+
+        def __getitem__(self, key):
+            item = super().__getitem__(key)
+            self.interrupt()
+            return item
+
+        def pop(self, *args):
+            item = super().pop(*args)
+            self.interrupt()
+            return item
+
+    trigger._logs = InterruptedLogs()
+    for i in range(3):
+        trigger.log(str(i), "info")
+    trigger._logs_timer = Mock()
+    trigger._send_logs_to_api()
+    trigger._send_logs_to_api()
+
+    assert trigger._logs.interrupted
+    assert logs_api.messages == ["0", "1", "2", "from the handler"]
 
 
 @pytest.mark.parametrize("remaining, expected", [(4, 4), (60, 30)])
@@ -402,6 +428,25 @@ def test_shutdown_is_bounded(logs_api, hanging):
     execute(trigger)
     # A hanging request would last 10 seconds, and the retries 65 seconds
     assert time.monotonic() - start < 5
+
+
+@pytest.mark.parametrize("hanging", [True, False])
+def test_logs_can_be_sent_after_a_shutdown_that_ran_out_of_time(logs_api, hanging):
+    trigger = LogAndStopTrigger()
+    trigger._LOGS_FLUSH_TIMEOUT = 0.1
+    logs_api.failing = True
+    if hanging:
+        logs_api.up.clear()
+    execute(trigger)
+
+    logs_api.failing = False
+    logs_api.up.set()
+    # Ends once the last send of `execute()`, still in progress, does
+    assert trigger._logs_timer.flush(TIMEOUT)
+    trigger._logs_flush_deadline = 0
+    trigger.log("later", "info")
+    trigger._send_logs_to_api()
+    assert logs_api.messages == ["before", "after", "later"]
 
 
 def test_shutdown_interrupts_the_wait_before_a_retry(logs_api):

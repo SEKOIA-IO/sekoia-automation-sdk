@@ -1,4 +1,5 @@
-from threading import Event, Thread
+from queue import SimpleQueue
+from threading import Event, Thread, current_thread
 from time import sleep
 from unittest.mock import patch
 
@@ -89,3 +90,67 @@ def test_timer_thread_cannot_start():
     # The next call tries again
     timer.wake()
     assert called.wait(10)
+
+
+def test_timer_start_tries_again_when_the_thread_cannot_start():
+    called = Event()
+    timer = RepeatedTimer(0.01, called.set)
+    with patch.object(Thread, "start", side_effect=RuntimeError("no thread")):
+        timer.start()
+    timer.start()
+    assert called.wait(10)
+    timer.stop()
+
+
+def test_timer_never_runs_two_calls_at_once():
+    """Even when the timer is woken up while its thread ends"""
+    concurrent = 0
+    max_concurrent = 0
+
+    def count():
+        nonlocal concurrent, max_concurrent
+        concurrent += 1
+        max_concurrent = max(max_concurrent, concurrent)
+        sleep(0.01)
+        concurrent -= 1
+
+    # Without `start()`, the thread ends as soon as it has nothing left to do
+    timer = RepeatedTimer(3600, count)
+
+    class WokenUpQueue:
+        """Wake the timer up each time its thread checks if it can end"""
+
+        def __init__(self):
+            self.queue = SimpleQueue()
+            self.get, self.put = self.queue.get, self.queue.put
+            self.waking_up = False
+            self.nb_left = 10
+
+        def empty(self):
+            if (
+                current_thread().name == "repeated-timer"
+                and self.nb_left
+                and not self.waking_up
+            ):
+                self.nb_left -= 1
+                self.waking_up = True
+                timer.wake()
+                self.waking_up = False
+            return self.queue.empty()
+
+    timer._signal = WokenUpQueue()
+    timer.wake()
+    while timer._signal.nb_left:
+        assert timer.flush(10)
+
+    assert timer.flush(10)
+    assert max_concurrent == 1
+
+
+def test_timer_flush_calls_on_end_even_after_the_timeout():
+    release, ended = Event(), Event()
+    timer = RepeatedTimer(3600, lambda: release.wait(10))
+    assert timer.flush(0.01, on_end=ended.set) is False
+    assert not ended.is_set()
+    release.set()
+    assert ended.wait(10)

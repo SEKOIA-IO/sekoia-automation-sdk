@@ -87,7 +87,8 @@ class Trigger(ModuleItem):
 
     LOGS_MAX_BATCH_SIZE = 50
     LOGS_MAX_DELTA = 5  # seconds
-    # Logs kept while the logs API is unavailable. Beyond, the oldest are dropped.
+    # Logs kept while the logs API is unavailable. Beyond, the oldest are dropped at the
+    # next attempt to send them.
     _LOGS_MAX_QUEUE_SIZE = 1000
     # Time given to the last logs to be sent when the trigger exits, in seconds.
     # Must fit, with `on_shutdown()`, in the grace period of Kubernetes (30 seconds).
@@ -119,12 +120,10 @@ class Trigger(ModuleItem):
         self._critical_log_sent = False
         self._rate_limited_logs = TLRUCache(4096, self.log_ttl)
         # Logs waiting to be sent. `log()` can run in any thread, or in a signal handler
-        # that interrupted it: it appends to this list without a lock, atomically.
+        # that interrupted it: it only appends to this list, atomically. Only
+        # `_send_logs_to_api()` removes logs from it, or puts them back.
         self._logs: list[dict] = []
         self._logs_dropped = 0
-        # Held to remove logs from the list, or put them back. Never during a request,
-        # and `log()` never waits for it. Reentrant, for a signal handler.
-        self._logs_queue_lock = RLock()
         # Held during a request to the logs API, so never acquire it in `log()`
         self._logs_send_lock = RLock()
         # Set once the trigger exits, with the time at which it stops sending logs
@@ -326,7 +325,6 @@ class Trigger(ModuleItem):
             self._stop_event.wait(self._STOP_EVENT_WAIT)
 
     def execute(self) -> None:
-        self._logs_flushing.clear()
         try:
             self._ensure_data_path_set()
             # Always restart the trigger, except if the error seems to be unrecoverable
@@ -354,7 +352,11 @@ class Trigger(ModuleItem):
         self._logs_timer.stop()
         self._logs_flush_deadline = time.monotonic() + self._LOGS_FLUSH_TIMEOUT
         self._logs_flushing.set()
-        if not self._logs_timer.flush(self._LOGS_FLUSH_TIMEOUT) or self._logs:
+        # The time limit ends with that last call: it does not apply to later logs
+        sent = self._logs_timer.flush(
+            self._LOGS_FLUSH_TIMEOUT, on_end=self._logs_flushing.clear
+        )
+        if not sent or self._logs:
             self._logger.warning("Some logs could not be sent before exiting")
 
     def _logs_flush_remaining_time(self) -> float:
@@ -510,7 +512,6 @@ class Trigger(ModuleItem):
                 "message": message,
             }
         )
-        self._drop_oldest_logs()
 
         if level == "critical":
             self._critical_log_sent = True
@@ -521,21 +522,22 @@ class Trigger(ModuleItem):
         ):
             self._logs_timer.wake()
 
-    def _drop_oldest_logs(self) -> None:
+    def _take_logs(self) -> list[dict]:
         """
-        Drop the oldest logs beyond the limit, except the critical one: it is only sent
-        once, and the platform relies on it to stop the trigger.
+        Remove the logs from the queue, to send them.
+
+        Beyond the limit, the oldest are dropped, except the critical one: it is only
+        sent once, and the platform relies on it to stop the trigger.
         """
-        if not self._logs_queue_lock.acquire(blocking=False):
-            # Another thread is already dropping logs, or taking them to send them: the
-            # few logs beyond the limit are dropped by the next call
-            return
-        try:
-            while len(self._logs) > self._LOGS_MAX_QUEUE_SIZE:
-                self._logs.pop(1 if self._logs[0]["level"] == "critical" else 0)
-                self._logs_dropped += 1
-        finally:
-            self._logs_queue_lock.release()
+        # One by one, so we won't lose logs that are added in the meantime
+        logs = [self._logs.pop(0) for _ in range(len(self._logs))]
+
+        if (excess := len(logs) - self._LOGS_MAX_QUEUE_SIZE) > 0:
+            critical = [log for log in logs[:excess] if log["level"] == "critical"]
+            logs = critical + logs[excess + len(critical) :]
+            self._logs_dropped += excess
+
+        return logs
 
     def _logs_request_timeout(self) -> float:
         """
@@ -564,16 +566,12 @@ class Trigger(ModuleItem):
         Send the queued logs in the calling thread, with retries: this can take minutes.
         """
         with self._logs_send_lock:
-            with self._logs_queue_lock:
-                # Only remove the logs taken: others may be added in the meantime
-                logs = self._logs[:]
-                del self._logs[: len(logs)]
-                dropped = self._logs_dropped
+            logs = self._take_logs()
             if not logs:
                 return
 
             payload = logs
-            if dropped:
+            if dropped := self._logs_dropped:
                 notice = {
                     "date": logs[0]["date"],
                     "level": "warning",
@@ -591,12 +589,9 @@ class Trigger(ModuleItem):
                 response.raise_for_status()
             except Exception:
                 # If the request failed, we put the logs back before the newer ones
-                with self._logs_queue_lock:
-                    self._logs[:0] = logs
-                    self._drop_oldest_logs()
+                self._logs[:0] = logs
                 raise
-            with self._logs_queue_lock:
-                self._logs_dropped -= dropped
+            self._logs_dropped = 0
 
     @abstractmethod
     def run(self) -> None:

@@ -1,7 +1,7 @@
 import logging
 from collections.abc import Callable
 from queue import Empty, SimpleQueue
-from threading import Event, Thread, current_thread
+from threading import Event, Lock, Thread
 
 logger = logging.getLogger(__name__)
 
@@ -13,9 +13,9 @@ class RepeatedTimer:
     `wake()` executes it at once, still in that thread. It also works before `start()`
     and after `stop()`: the thread then ends as soon as it has nothing left to do.
 
-    `start()`, `stop()` and `wake()` never block and take no lock, so that they can be
-    called from a signal handler, whatever the code it interrupted. They rely on
-    `SimpleQueue.put()`, which is reentrant, unlike `Event.set()`.
+    `start()`, `stop()` and `wake()` never wait for the function nor for a lock, so
+    that they can be called from a signal handler, whatever the code it interrupted.
+    They rely on `SimpleQueue.put()`, which is reentrant, unlike `Event.set()`.
     """
 
     def __init__(self, interval: float, function: Callable[[], object]):
@@ -23,15 +23,26 @@ class RepeatedTimer:
         self.function = function
         self.is_running = False
         self._stopped = False
-        self._thread: Thread | None = None
+        # Held by the thread as long as it lives, so that there is only one. Nothing
+        # waits for it: if it is held, the thread sees the signal.
+        self._thread_lock = Lock()
         # Ends the wait of the thread, which then looks at the attributes below
         self._signal: SimpleQueue[None] = SimpleQueue()
         self._wake_requested = False
-        self._flush_requests: list[Event] = []
+        self._flush_requests: list[tuple[Event, Callable[[], object] | None]] = []
 
     def _run(self) -> None:
-        # If concurrent calls to `_notify()` started several threads, keep only one
-        while self._thread is current_thread():
+        while True:
+            try:
+                self._handle_signals()
+            finally:
+                self._thread_lock.release()
+            # A signal sent just before the release did not start another thread
+            if self._signal.empty() or not self._thread_lock.acquire(blocking=False):
+                return
+
+    def _handle_signals(self) -> None:
+        while self.is_running or not self._signal.empty():
             try:
                 self._signal.get(timeout=self.interval if self.is_running else 0)
                 due = False
@@ -46,14 +57,6 @@ class RepeatedTimer:
             if due:
                 self._call()
 
-            if not self.is_running:
-                # Forget the thread before the last check: a concurrent `_notify()`
-                # is either seen here or starts a new thread
-                self._thread = None
-                if self._signal.empty():
-                    return
-                self._thread = current_thread()
-
     def _call(self) -> None:
         flush_requests = []
         while self._flush_requests:
@@ -64,25 +67,26 @@ class RepeatedTimer:
             # Don't let an error end the thread: the next call may succeed
             logger.warning(f"Error in the function of a repeated timer: {e!r}")
         finally:
-            for request in flush_requests:
-                request.set()
+            for ended, on_end in flush_requests:
+                if on_end:
+                    on_end()
+                ended.set()
 
     def _notify(self) -> None:
         # One pending signal is enough, whatever the number of calls
         if self._signal.empty():
             self._signal.put(None)
-        if self._thread is None:
-            thread = Thread(target=self._run, name="repeated-timer", daemon=True)
-            self._thread = thread
+        if self._thread_lock.acquire(blocking=False):
             try:
-                thread.start()
+                Thread(target=self._run, name="repeated-timer", daemon=True).start()
             except RuntimeError as e:
                 # No more threads available, or the interpreter is shutting down
-                self._thread = None
+                self._thread_lock.release()
                 logger.warning(f"Unable to start the thread of a repeated timer: {e}")
 
     def start(self) -> None:
-        if not self._stopped and not self.is_running:
+        # Try again if a previous call could not start the thread
+        if not self._stopped and not (self.is_running and self._thread_lock.locked()):
             self.is_running = True
             self._notify()
 
@@ -92,7 +96,7 @@ class RepeatedTimer:
         """
         self._stopped = True
         self.is_running = False
-        if self._thread is not None:
+        if self._thread_lock.locked():
             self._notify()
 
     def wake(self) -> None:
@@ -102,14 +106,19 @@ class RepeatedTimer:
         self._wake_requested = True
         self._notify()
 
-    def flush(self, timeout: float) -> bool:
+    def flush(self, timeout: float, on_end: Callable[[], object] | None = None) -> bool:
         """
         Execute the function and wait up to `timeout` seconds for that call to end
+
+        Args:
+            timeout: float
+            on_end: Callable[[], object] | None: Called in the thread when that call
+                ends, even after the timeout
 
         Returns:
             bool: False if the call did not end in time
         """
-        request = Event()
-        self._flush_requests.append(request)
+        ended = Event()
+        self._flush_requests.append((ended, on_end))
         self.wake()
-        return request.wait(timeout)
+        return ended.wait(timeout)

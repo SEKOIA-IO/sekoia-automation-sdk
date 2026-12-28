@@ -145,7 +145,8 @@ class MetricsMixin:
 
         Args:
             intake_key: str
-            reason: str: The HTTP status of the intake, else `error`
+            reason: str: The HTTP status of the intake, `cancelled` for events given up
+                because the push of others failed, else `error`
             count: int
         """
         if self.undelivered_events_counter:

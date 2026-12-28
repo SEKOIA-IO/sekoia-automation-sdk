@@ -1350,3 +1350,88 @@ async def test_async_push_events_response_not_json_not_retried(
     async_connector.put_undelivered_events.assert_called_once_with(
         intake_key="", reason="error", count=1
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("max_concurrency_tasks", [1, 1000])
+async def test_async_next_run_accounts_for_each_chunk_of_a_failed_push(
+    async_connector: DummyAsyncConnector, max_concurrency_tasks: int
+):
+    """
+    When a chunk fails, the events of the chunks already accepted are forwarded, and
+    the ones of the failed and cancelled chunks undelivered, each counted once.
+    """
+    async_connector.max_concurrency_tasks = max_concurrency_tasks
+    async_connector.put_forwarded_events = Mock()
+    async_connector.put_undelivered_events = Mock()
+    async_connector.set_events(
+        # The second batch is split in chunks of 2 events: accepted, failed, cancelled
+        [["first"], ["a" * 60, "a" * 60, "b" * 60, "b" * 60, "c" * 60, "c" * 60]]
+    )
+    request_url = urljoin(async_connector.configuration.intake_server, "batch")
+    accepted = asyncio.Event()
+
+    async def answer(url, **kwargs) -> CallbackResult:
+        events = kwargs["json"]["jsons"]
+        if events[0].startswith("b"):
+            await accepted.wait()
+            # Let the task of the accepted chunk end
+            for _ in range(10):
+                await asyncio.sleep(0)
+            return CallbackResult(status=400, body="Bad request")
+        if events[0].startswith("c"):
+            await asyncio.sleep(60)
+        if events[0].startswith("a"):
+            accepted.set()
+        return CallbackResult(status=200, payload={"event_ids": events})
+
+    with (
+        aioresponses() as mocked_responses,
+        patch("sekoia_automation.connector.CHUNK_BYTES_MAX_SIZE", 128),
+    ):
+        mocked_responses.post(request_url, callback=answer, repeat=True)
+
+        with pytest.raises(IntakePushError, match="HTTP 400"):
+            await async_connector.async_next_run()
+
+    forwarded = [
+        call.kwargs["count"] for call in async_connector.put_forwarded_events.mock_calls
+    ]
+    # The accepted chunk of the failed push, then the first batch
+    assert forwarded == [2, 1]
+    undelivered = {
+        call.kwargs["reason"]: call.kwargs["count"]
+        for call in async_connector.put_undelivered_events.mock_calls
+    }
+    assert undelivered == {"400": 2, "cancelled": 2}
+    assert async_connector.put_undelivered_events.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_async_push_events_counts_the_chunks_when_the_push_is_cancelled(
+    async_connector: DummyAsyncConnector,
+):
+    """The events of a push cancelled from outside are undelivered."""
+    async_connector.put_forwarded_events = Mock()
+    async_connector.put_undelivered_events = Mock()
+    request_url = urljoin(async_connector.configuration.intake_server, "batch")
+    called = asyncio.Event()
+
+    async def answer(url, **kwargs) -> CallbackResult:
+        called.set()
+        await asyncio.sleep(60)
+        return CallbackResult(status=200, payload={"event_ids": ["001"]})
+
+    with aioresponses() as mocked_responses:
+        mocked_responses.post(request_url, callback=answer)
+        push = asyncio.create_task(async_connector.push_data_to_intakes(["a", "b"]))
+        await called.wait()
+        push.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await push
+
+    async_connector.put_forwarded_events.assert_not_called()
+    async_connector.put_undelivered_events.assert_called_once_with(
+        intake_key="", reason="cancelled", count=2
+    )

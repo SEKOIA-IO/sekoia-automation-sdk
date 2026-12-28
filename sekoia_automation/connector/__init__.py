@@ -264,7 +264,8 @@ class Connector(Trigger, MetricsMixin, ABC):
 
         Args:
             nb_events: int
-            reason: int | str: The HTTP status of the intake, else `error`
+            reason: int | str: The HTTP status of the intake, `cancelled` for a chunk
+                given up because another one failed, else `error`
         """
         self.put_undelivered_events(
             intake_key=self.configuration.intake_key,

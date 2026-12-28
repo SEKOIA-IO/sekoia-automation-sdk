@@ -11,13 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Connectors count the events the intake did not accept in the
   `undelivered_events` metric. Its `reason` label is the HTTP status of the
-  intake, or `error` without one.
+  intake, `error` without one, or `cancelled` for the chunks `AsyncConnector`
+  gives up because another chunk of the push failed.
 
 ### Changed
 
 - The `forwarded_events` metric counts the events the intake accepted, instead
   of every event collected, also when a push of `AsyncConnector` fails after
-  the intake accepted other batches.
+  the intake accepted other batches or chunks.
 - Connectors log each failed attempt to push events as a warning. `Connector`
   used to log only the last one, after one hour. The HTTP errors of the intake
   are logged locally and sent to the logs API, rate limited, but no longer

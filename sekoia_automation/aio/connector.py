@@ -304,6 +304,11 @@ class AsyncConnector(Connector, ABC):
         is raised. The time of the last events, which the health check relies on,
         only moves once at least one chunk is sent and all of them are.
 
+        The caller gets no ids when a chunk fails: the events of the chunks the intake
+        accepted are then counted here in the `forwarded_events` metric. The ones of
+        the cancelled chunks are counted as undelivered, although the intake may have
+        received a chunk cancelled before its response.
+
         Args:
             events: list[str]
 
@@ -335,6 +340,7 @@ class AsyncConnector(Connector, ABC):
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
+                self._account_for_failed_push(chunks, tasks)
                 raise
 
         for ids in results:
@@ -343,6 +349,27 @@ class AsyncConnector(Connector, ABC):
         self._last_events_time = datetime.now(UTC).replace(tzinfo=None)
 
         return result_ids
+
+    def _account_for_failed_push(
+        self, chunks: list[list], tasks: list[asyncio.Task[list[str]]]
+    ) -> None:
+        """
+        Count the events of the chunks accepted or cancelled when a push fails.
+
+        The failed chunks are already counted by `_async_send_chunk`. It cannot count
+        the cancelled ones: a task cancelled before it starts never runs.
+        """
+        nb_accepted = 0
+        for chunk, task in zip(chunks, tasks, strict=True):
+            if task.cancelled():
+                self._on_push_failed(len(chunk), "cancelled")
+            elif task.exception() is None:
+                nb_accepted += len(task.result())
+
+        if nb_accepted:
+            self.put_forwarded_events(
+                intake_key=self.configuration.intake_key, count=nb_accepted
+            )
 
     async def async_iterate(
         self,
@@ -373,7 +400,8 @@ class AsyncConnector(Connector, ABC):
                     )
         finally:
             # Metric about processing count: the events the intake accepted, also
-            # counted when the push of a next batch fails
+            # counted when the push of a next batch fails. `push_data_to_intakes`
+            # counts the ones of the batch that fails.
             self.put_forwarded_events(
                 intake_key=self.configuration.intake_key,
                 count=total_number_of_forwarded_events,

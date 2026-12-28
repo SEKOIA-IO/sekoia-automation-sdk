@@ -68,9 +68,13 @@ class RepeatedTimer:
             logger.warning(f"Error in the function of a repeated timer: {e!r}")
         finally:
             for ended, on_end in flush_requests:
-                if on_end:
-                    on_end()
-                ended.set()
+                try:
+                    if on_end:
+                        on_end()
+                except Exception as e:
+                    logger.warning(f"Error at the end of a repeated timer flush: {e!r}")
+                finally:
+                    ended.set()
 
     def _notify(self) -> None:
         # One pending signal is enough, whatever the number of calls

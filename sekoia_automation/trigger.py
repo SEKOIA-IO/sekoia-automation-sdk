@@ -529,8 +529,9 @@ class Trigger(ModuleItem):
         Beyond the limit, the oldest are dropped, except the critical one: it is only
         sent once, and the platform relies on it to stop the trigger.
         """
-        # One by one, so we won't lose logs that are added in the meantime
-        logs = [self._logs.pop(0) for _ in range(len(self._logs))]
+        # Only remove the logs that are copied: `log()` may add others in the meantime
+        logs = self._logs[:]
+        del self._logs[: len(logs)]
 
         if (excess := len(logs) - self._LOGS_MAX_QUEUE_SIZE) > 0:
             critical = [log for log in logs[:excess] if log["level"] == "critical"]

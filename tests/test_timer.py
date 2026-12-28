@@ -1,7 +1,7 @@
 from queue import SimpleQueue
 from threading import Event, Thread, current_thread
 from time import sleep
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from sekoia_automation.timer import RepeatedTimer
 
@@ -154,3 +154,26 @@ def test_timer_flush_calls_on_end_even_after_the_timeout():
     assert not ended.is_set()
     release.set()
     assert ended.wait(10)
+
+
+def test_timer_survives_an_error_of_on_end():
+    calls = []
+    called_again = Event()
+
+    def count():
+        calls.append(1)
+        if len(calls) == 3:
+            called_again.set()
+
+    timer = RepeatedTimer(0.01, count)
+    # Both are pending when the thread starts
+    ended = Event()
+    timer._flush_requests.append((ended, None))
+    assert timer.flush(10, on_end=Mock(side_effect=ValueError)) is True
+    assert ended.wait(10)
+
+    timer.start()
+    assert timer.flush(10, on_end=Mock(side_effect=ValueError)) is True
+    calls.clear()
+    assert called_again.wait(10)
+    timer.stop()

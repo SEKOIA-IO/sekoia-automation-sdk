@@ -336,19 +336,20 @@ class AsyncConnector(Connector, ABC):
                     session, self._batchapi_url, index, chunk, pushes[index]
                 )
 
-        async with self.session() as session:
-            tasks = [
-                asyncio.create_task(send(session, index, chunk))
-                for index, chunk in enumerate(chunks)
-            ]
-            try:
+        tasks: list[asyncio.Task[list[str]]] = []
+        try:
+            async with self.session() as session:
+                tasks.extend(
+                    asyncio.create_task(send(session, index, chunk))
+                    for index, chunk in enumerate(chunks)
+                )
                 results = await asyncio.gather(*tasks)
-            except BaseException:
-                for task in tasks:
-                    task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-                self._account_for_failed_push(pushes, tasks)
-                raise
+        except BaseException:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self._account_for_failed_push(pushes, tasks)
+            raise
 
         for ids in results:
             result_ids.extend(ids)
@@ -365,8 +366,13 @@ class AsyncConnector(Connector, ABC):
 
         The events of the failed chunks the intake did not accept are already counted by
         `_async_send_chunk`. It cannot count the cancelled ones: a task cancelled before
-        it starts never runs.
+        it starts never runs. There are no tasks if the push is cancelled while it waits
+        for the session.
         """
+        if not tasks:
+            self._on_push_failed(sum(push.nb_pending for push in pushes), "cancelled")
+            return
+
         nb_accepted = 0
         for push, task in zip(pushes, tasks, strict=True):
             nb_accepted += len(push.event_ids)

@@ -1,4 +1,5 @@
 import logging
+import threading
 from collections.abc import Generator
 from datetime import datetime
 from unittest.mock import Mock, PropertyMock, patch
@@ -6,6 +7,8 @@ from unittest.mock import Mock, PropertyMock, patch
 import meteorjson
 import pytest
 import requests
+import sentry_sdk
+from sentry_sdk.integrations.logging import LoggingIntegration
 from tenacity import Retrying, stop_after_attempt, wait_none
 
 from sekoia_automation.connector import (
@@ -663,7 +666,7 @@ def test_push_events_errors_of_the_intake_are_not_reported_to_sentry(
     with (
         patch("sentry_sdk.capture_message") as capture_message,
         patch("sentry_sdk.capture_exception") as capture_exception,
-        patch.object(test_connector._logger, "log") as local_log,
+        patch("sekoia_automation.connector.intake_logger.log") as local_log,
     ):
         result = test_connector.push_events_to_intakes(EVENTS, sync=True)
 
@@ -702,6 +705,51 @@ def test_push_events_errors_of_the_intake_are_not_reported_to_sentry(
             "Failed to forward events: The intake answered HTTP 400: Bad request",
         ),
     ]
+
+
+def test_push_events_errors_of_the_intake_are_ignored_by_the_logging_integration(
+    test_connector, mocked_trigger_logs
+):
+    """Once enabled, it reports the errors written to the local logs"""
+    mocked_trigger_logs.post(
+        "https://intake.sekoia.io/batch", status_code=400, text="Bad request"
+    )
+    del test_connector.log
+    events: list[dict] = []
+
+    with sentry_sdk.isolation_scope() as scope:
+        client = sentry_sdk.Client(
+            dsn="https://key@sentry.invalid/1",
+            integrations=[LoggingIntegration(event_level=logging.ERROR)],
+            before_send=lambda event, _hint: events.append(event),
+        )
+        scope.set_client(client)
+
+        test_connector.push_events_to_intakes(EVENTS, sync=True)
+        assert events == []
+
+        # The other errors of the connector are still reported
+        test_connector._logger.error("Not an error of the intake")
+        assert len(events) == 1
+
+
+def test_push_events_creates_the_counters_before_the_threads(
+    test_connector, mocked_trigger_logs
+):
+    mocked_trigger_logs.post(
+        "https://intake.sekoia.io/batch", json={"event_ids": ["id"]}
+    )
+    created_in = []
+
+    class Metrics(DummyConnector):
+        @property
+        def undelivered_events_counter(self):
+            created_in.append(threading.current_thread())
+
+    test_connector.__class__ = Metrics
+    test_connector.push_events_to_intakes(EVENTS)
+
+    assert created_in == [threading.current_thread()]
 
 
 INVALID_INTAKE_KEY_RESULT = {

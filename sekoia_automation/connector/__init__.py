@@ -361,8 +361,9 @@ class Connector(Trigger, MetricsMixin, ABC):
         Account for an HTTP error of the intake
 
         The intake answers the highest status of the events when it refuses all of them.
-        The ones that are too large are discarded, to not be sent again with the others.
-        Any other error is about the whole push.
+        The ones that are too large are discarded, to not be sent again with the others:
+        the error is then about the remaining events. Any other error is about the whole
+        push.
 
         Args:
             push: ChunkPush
@@ -377,9 +378,13 @@ class Connector(Trigger, MetricsMixin, ABC):
         except meteorjson.JSONDecodeError:
             payload = None
 
-        self._settle_events(
+        refusals = self._settle_events(
             push, payload, lambda event_status: event_status != EVENT_TOO_LARGE_STATUS
         )
+        if refusals and status == EVENT_TOO_LARGE_STATUS:
+            # The status of the events that were discarded, not of the remaining ones
+            status = max(refusal.status for refusal in refusals)
+
         return intake_push_error(status, text) if push.nb_pending else None
 
     def _post_chunk(self, batch_api: str, push: ChunkPush) -> None:

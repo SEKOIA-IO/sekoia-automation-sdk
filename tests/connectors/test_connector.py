@@ -910,6 +910,42 @@ def test_push_events_all_refused_discards_only_the_too_large_ones(
     metrics.put_undelivered_events.assert_not_called()
 
 
+def test_push_events_all_refused_retries_the_events_that_are_not_too_large(
+    metrics, mocked_trigger_logs
+):
+    """The highest status, 413, is the one of the discarded event"""
+    mocked_trigger_logs.post(
+        BATCH_URL,
+        [
+            {
+                "status_code": 413,
+                "json": batch_response(TOO_LARGE, (408, "TIMEOUT")),
+            },
+            {"status_code": 202, "json": batch_response((200, "id-b"))},
+        ],
+    )
+
+    assert metrics.push_events_to_intakes(["a", "b"], sync=True) == ["id-b"]
+
+    assert _pushed_events(mocked_trigger_logs) == [["a", "b"], ["b"]]
+    metrics.put_discarded_events.assert_called_once_with(intake_key="", count=1)
+    metrics.put_undelivered_events.assert_not_called()
+
+
+def test_push_events_keeps_the_order_when_a_resend_has_no_results(
+    metrics, mocked_trigger_logs
+):
+    mocked_trigger_logs.post(
+        BATCH_URL,
+        [
+            {"json": batch_response(INTERNAL_ERROR, (200, "id-b"))},
+            {"json": {"event_ids": ["id-a"]}},
+        ],
+    )
+
+    assert metrics.push_events_to_intakes(["a", "b"], sync=True) == ["id-a", "id-b"]
+
+
 def test_push_events_all_too_large(metrics, mocked_trigger_logs):
     mocked_trigger_logs.post(
         BATCH_URL, status_code=413, json=batch_response(TOO_LARGE, TOO_LARGE)
@@ -954,6 +990,7 @@ MALFORMED_RESULTS = [
     # Not consistent with the only id in `event_ids`
     [REFUSED, REFUSED],
     [{"status": 200}, {"status": 200}],
+    [{"status": 200, "data": {"id": "another-id"}}, REFUSED],
 ]
 
 

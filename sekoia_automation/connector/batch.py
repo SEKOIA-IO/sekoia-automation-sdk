@@ -57,6 +57,8 @@ def sort_batch_results(
         return None
 
     accepted: list[int] = []
+    # The ids of the accepted events according to `results`, None when not given
+    result_ids: list[Any] = []
     retryable: dict[int, Refusal] = {}
     discarded: dict[int, Refusal] = {}
     for index, result in enumerate(results):
@@ -66,6 +68,8 @@ def sort_batch_results(
 
         if status < 400:
             accepted.append(index)
+            data = result.get("data")
+            result_ids.append(data.get("id") if isinstance(data, dict) else None)
             continue
 
         error = result.get("error")
@@ -73,7 +77,10 @@ def sort_batch_results(
         refusal = Refusal(status, code if isinstance(code, str) else "")
         (retryable if is_retryable(status) else discarded)[index] = refusal
 
-    if len(accepted) != len(event_ids):
+    if len(accepted) != len(event_ids) or any(
+        not isinstance(event_id, str) or result_id not in (None, event_id)
+        for event_id, result_id in zip(event_ids, result_ids, strict=True)
+    ):
         return None
 
     return BatchResults(
@@ -122,5 +129,9 @@ class ChunkPush:
 
     def settle_all(self, event_ids: list[str]) -> None:
         """End the push when the intake does not tell the result of each event"""
-        self._unsorted_ids.extend(event_ids)
+        if len(event_ids) == len(self._pending):
+            # Every pending event is accepted: their ids are in the same order
+            self._accepted.update(zip(self._pending, event_ids, strict=True))
+        else:
+            self._unsorted_ids.extend(event_ids)
         self._pending = {}

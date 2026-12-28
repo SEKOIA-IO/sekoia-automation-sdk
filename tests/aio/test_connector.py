@@ -1703,6 +1703,26 @@ async def test_async_push_events_all_refused_discards_only_the_too_large_ones(
 
 
 @pytest.mark.asyncio
+async def test_async_push_events_all_refused_retries_the_ones_that_are_not_too_large(
+    metrics: DummyAsyncConnector,
+):
+    """The highest status, 413, is the one of the discarded event"""
+    url = metrics._batchapi_url
+
+    with aioresponses() as mocked_responses:
+        mocked_responses.post(
+            url, status=413, payload=batch_response(TOO_LARGE, (408, "TIMEOUT"))
+        )
+        mocked_responses.post(url, status=202, payload=batch_response((200, "id-b")))
+
+        assert await metrics.push_data_to_intakes(["a", "b"]) == ["id-b"]
+
+    assert _pushed_events(mocked_responses, url) == [["a", "b"], ["b"]]
+    metrics.put_discarded_events.assert_called_once_with(intake_key="", count=1)
+    metrics.put_undelivered_events.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_async_push_events_all_too_large_does_not_raise(
     metrics: DummyAsyncConnector,
 ):

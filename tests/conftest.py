@@ -1,5 +1,6 @@
 import asyncio
 import random
+import threading
 from pathlib import Path
 from shutil import rmtree
 from tempfile import mkdtemp
@@ -117,6 +118,12 @@ def mocked_trigger_logs():
             mock.post("http://sekoia-playbooks/logs")
 
             yield mock
+
+            # Logs are sent in the background: don't let a thread outlive the mock, its
+            # requests would reach the mock of the next test
+            for thread in threading.enumerate():
+                if thread.name == "repeated-timer":
+                    thread.join(timeout=5)
 
 
 @pytest.fixture(scope="session")

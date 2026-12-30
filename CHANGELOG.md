@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## 1.33.2 - 2026-12-28
+
+### Changed
+
+- `Trigger.log()` never waits for the logs API: a background thread sends the
+  logs, at once for an error, a critical log or a full batch. It no longer
+  raises when that API is unavailable. A test that checks the request made by
+  `log("...", "error")` must wait for it.
+- At most 1000 logs are kept while the logs API is unavailable. Beyond, the
+  oldest are dropped, except a critical one, and a warning gives their number
+  once it is back.
+
+### Fixed
+
+- An error logged while the logs API was unavailable blocked the caller for
+  a minute or more. In an `AsyncConnector`, it froze the event loop, with its
+  pushes, heartbeats and shutdown.
+- Logs were no longer sent periodically after an outage of the logs API longer
+  than the retries, until the trigger was restarted.
+- Logs put back in the queue after a failed request are sent before the newer
+  ones, and a log added while a batch is being taken is no longer lost.
+- `Trigger.execute()` spends at most 10 seconds sending the last logs when it
+  exits. It also sends them when it fails before `run()`, and an exit without
+  `stop()` no longer leaves a timer that keeps the process alive.
+
 ## 1.32.2 - 2026-12-23
 
 ### Changed

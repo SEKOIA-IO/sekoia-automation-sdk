@@ -116,6 +116,32 @@ def test_send_event(mocked_trigger_logs):
     trigger.send_event("my_event", {"foo": "bar"})
 
 
+@pytest.mark.parametrize("method", ["send_event", "send_normalized_event"])
+def test_send_event_with_request_id(mocked_trigger_logs, method):
+    trigger = DummyTrigger()
+    callback = mocked_trigger_logs.post("http://sekoia-playbooks/callback")
+
+    getattr(trigger, method)("my_event", {"foo": "bar"}, request_id="my-request-id")
+
+    assert callback.last_request.json() == {
+        "name": "my_event",
+        "event": {"foo": "bar"},
+        "request_id": "my-request-id",
+    }
+
+
+def test_send_event_default_request_id_is_unique(mocked_trigger_logs):
+    trigger = DummyTrigger()
+    callback = mocked_trigger_logs.post("http://sekoia-playbooks/callback")
+
+    trigger.send_event("my_event", {"foo": "bar"})
+    trigger.send_event("my_event", {"foo": "bar"})
+
+    request_ids = [request.json()["request_id"] for request in callback.request_history]
+    assert all(request_ids)
+    assert len(set(request_ids)) == 2
+
+
 def test_send_event_4xx_error(mocked_trigger_logs):
     trigger = DummyTrigger()
 
@@ -263,14 +289,14 @@ def test_trigger_event_normalization(mocked_trigger_logs):
         # An empty event should use the default value
         trigger._execute_once()
         send_normalized_event.assert_called_with(
-            "test", {"field": "value", "number": 0}, None, False
+            "test", {"field": "value", "number": 0}, None, False, None
         )
 
         # The event value should be validated / coerced
         trigger.event = {"field": 42}
         trigger._execute_once()
         send_normalized_event.assert_called_with(
-            "test", {"field": "42", "number": 0}, None, False
+            "test", {"field": "42", "number": 0}, None, False, None
         )
 
         # Validation Errors should be raised when the event is wrong

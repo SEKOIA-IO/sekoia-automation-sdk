@@ -358,6 +358,7 @@ class Trigger(ModuleItem):
         event: dict,
         directory: str | None = None,
         remove_directory: bool = False,
+        request_id: str | None = None,
     ) -> None:
         """
         Send a normalized event to Sekoia.io so that it triggers a playbook run.
@@ -367,13 +368,21 @@ class Trigger(ModuleItem):
             event: dict
             directory: str | None
             remove_directory: bool
+            request_id: str | None
+                Identifies the event: the API ignores an event whose `request_id`
+                it recently received. Only needed when the same event may be sent
+                more than once. Defaults to a random UUID.
         """
         # Reset the consecutive error count
         self._error_count = 0
         self._last_events_time = datetime.now(UTC).replace(tzinfo=None)
 
         # Add request_id to the data to be able to track the request
-        data = {"name": event_name, "event": event, "request_id": str(uuid4())}
+        data = {
+            "name": event_name,
+            "event": event,
+            "request_id": request_id or str(uuid4()),
+        }
 
         with self._ensure_directory(directory, remove_directory) as directory_location:
             if directory_location:
@@ -387,6 +396,7 @@ class Trigger(ModuleItem):
         event: dict | BaseModel,
         directory: str | None = None,
         remove_directory: bool = False,
+        request_id: str | None = None,
     ) -> None:
         """
         Send an event to Sekoia.io so that it triggers playbook runs.
@@ -398,12 +408,17 @@ class Trigger(ModuleItem):
             event: dict
             directory: str | None
             remove_directory: bool
+            request_id: str | None
+                Identifies the event: the API ignores an event whose `request_id`
+                it recently received. Only needed when the same event may be sent
+                more than once. Defaults to a random UUID.
         """
         return self.send_normalized_event(
             event_name,
             validate_with_model(self.results_model, event),
             directory,
             remove_directory,
+            request_id,
         )
 
     def log_exception(self, exception: Exception, **kwargs):

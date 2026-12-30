@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## 1.33.0 - 2026-12-30
+
+### Added
+
+- `Trigger.send_event()` and `Trigger.send_normalized_event()` accept an
+  optional `request_id`, which identifies the event: the API ignores an event
+  whose `request_id` it recently received. A trigger that may send the same
+  event more than once can pass a stable value. By default, each event still
+  gets a random one.
+
 ## 1.32.2 - 2026-12-23
 
 ### Changed

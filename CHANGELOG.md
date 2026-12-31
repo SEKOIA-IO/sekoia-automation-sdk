@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## 1.33.0 - 2026-12-28
+
+### Added
+
+- Connectors count the events the intake did not accept in the
+  `undelivered_events` metric. Its `reason` label is the HTTP status of the
+  intake, `error` without one, or `cancelled` for the chunks `AsyncConnector`
+  gives up because another chunk of the push failed.
+
+### Changed
+
+- The `forwarded_events` metric counts the events the intake accepted, instead
+  of every event collected, also when a push of `AsyncConnector` fails after
+  the intake accepted other batches or chunks.
+- Connectors log each failed attempt to push events as a warning. `Connector`
+  used to log only the last one, after one hour. The HTTP errors of the intake
+  are logged locally and sent to the logs API, rate limited, but no longer
+  reported to Sentry.
+- The message of `IntakePushError` is now `The intake answered HTTP <status>:
+  <reason>`, without the chunk and the attempt, which are in the local logs. The
+  class moved to `sekoia_automation.exceptions` and can still be imported from
+  `sekoia_automation.aio.connector`.
+
+### Fixed
+
+- `Connector` no longer retries for one hour a push of events the intake rejects
+  for good: only connection errors, timeouts, HTTP 408, 422, 429 and 5xx are
+  retried, as `AsyncConnector` does. The other HTTP errors end the push at once,
+  with the response of the intake in the logs.
+- `Connector` and `AsyncConnector` retry a 422 for 10 minutes instead of one
+  hour, the time the intake takes to know the key of a new intake. Once the key
+  was rejected that long, the next 422 are not retried until the intake accepts
+  events again.
+
 ## 1.32.2 - 2026-12-23
 
 ### Changed
